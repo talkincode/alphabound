@@ -90,6 +90,9 @@ pub const Input = struct {
     current_weight: Decimal,
     /// Weight the Risk Kernel admitted (already <= what the agent asked for).
     target_weight: Decimal,
+    /// Only for an opening buy from exactly flat sized by the recovery budget.
+    /// Waives the anti-churn percentage, never the absolute or frequency floors.
+    flat_reentry: bool = false,
     macro_driven: bool,
     trend: Trend,
     recent: Recent,
@@ -129,7 +132,8 @@ pub fn evaluate(p: Params, in: Input) Verdict {
     var floor = p.min_trade_notional;
     // Closing out or de-risking an underwater book only faces the absolute floor.
     const closing = sell and in.target_weight.isZero();
-    if (!underwater_sell and !closing and p.min_trade_equity_frac.gt(Decimal.zero)) {
+    const opening_probe = in.flat_reentry and !sell and in.current_weight.isZero();
+    if (!opening_probe and !underwater_sell and !closing and p.min_trade_equity_frac.gt(Decimal.zero)) {
         const rel = in.equity.mul(p.min_trade_equity_frac, .down) catch Decimal.zero;
         floor = Decimal.max(floor, rel);
     }
@@ -253,6 +257,26 @@ test "min trade blocks dust but not a real move" {
     try testing.expectEqual(Verdict.block_min_trade, evaluate(p, in));
     p.min_trade_notional = d("10");
     try testing.expectEqual(Verdict.allow, evaluate(p, in));
+}
+
+test "a budgeted flat opening waives only the relative anti-churn floor" {
+    var in = baseInput();
+    in.current_weight = Decimal.zero;
+    in.target_weight = d("0.02"); // Synthetic 20 notional vs usual 50 minimum.
+    const p = Params{ .min_trade_notional = d("10") };
+    try testing.expectEqual(Verdict.block_min_trade, evaluate(p, in));
+    in.flat_reentry = true;
+    try testing.expectEqual(Verdict.allow, evaluate(p, in));
+    in.target_weight = d("0.009");
+    try testing.expectEqual(Verdict.block_min_trade, evaluate(p, in));
+    in.target_weight = d("0.02");
+    in.recent.decisions_24h = p.daily_trade_cap;
+    try testing.expectEqual(Verdict.block_daily_cap, evaluate(p, in));
+    in.recent = .{ .last_side = .sell, .last_ms = in.now_ms - hour_ms };
+    try testing.expectEqual(Verdict.block_reverse_cooldown, evaluate(p, in));
+    in.recent = .{};
+    in.current_weight = d("0.001");
+    try testing.expectEqual(Verdict.block_min_trade, evaluate(p, in));
 }
 
 test "daily cap" {

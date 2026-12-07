@@ -59,17 +59,33 @@ pub const Input = struct {
     min_notional: Decimal = Decimal.zero,
     /// Venue quantity increment. Default is the smallest representable BTC unit.
     lot_size: Decimal = Decimal.fromRaw(1),
+
+    pub fn requiredReviews(self: Input) ExposureReviewRequirements {
+        var r = exposureReviewRequirements(self.snapshot, self.min_size, self.min_notional, self.lot_size);
+        if (self.facts.flat_reentry) |probe| {
+            if (probe == .blocked) r.add_eval_required = false;
+        }
+        return r;
+    }
 };
 
 /// Opportunity-cost facts for self-review. Counts and marks only — no advice.
 pub const ReviewFacts = struct {
     hold_streak: u32 = 0,
+    /// Size-only counterfactual for a flat book close to its drawdown limit.
+    /// Supplied by the host; the model cannot probe or configure the kernel.
+    flat_reentry: ?FlatReentry = null,
     /// Wall-clock ms since the newest fill; null if the book has never traded.
     ms_since_last_fill: ?i64 = null,
     has_benchmark: bool = false,
     shadow_return: Decimal = Decimal.zero,
     bh_return: Decimal = Decimal.zero,
     alpha_return: Decimal = Decimal.zero,
+};
+
+pub const FlatReentry = union(enum) {
+    fits: struct { max_target_weight: Decimal, buy_notional: Decimal, stress_equity: Decimal, floor: Decimal },
+    blocked: []const u8,
 };
 
 /// Required counterfactuals on every HOLD, not instructions to trade.
@@ -309,7 +325,16 @@ fn writeReviewFacts(w: *std.Io.Writer, input: Input) !void {
     } else {
         try w.writeAll("\"shadow_return\":null,\"bh_return\":null,\"alpha_return\":null,");
     }
-    const required = exposureReviewRequirements(input.snapshot, input.min_size, input.min_notional, input.lot_size);
+    try w.writeAll("\"flat_reentry\":");
+    if (f.flat_reentry) |probe| switch (probe) {
+        .fits => |p| try w.print("{{\"size_status\":\"fits\",\"max_target_btc_weight\":\"{f}\",\"buy_notional\":\"{f}\",\"stress_equity\":\"{f}\",\"effective_floor\":\"{f}\"}},", .{ p.max_target_weight, p.buy_notional, p.stress_equity, p.floor }),
+        .blocked => |reason| {
+            try w.writeAll("{\"size_status\":\"blocked\",\"reason\":");
+            try std.json.Stringify.value(reason, .{}, w);
+            try w.writeAll("},");
+        },
+    } else try w.writeAll("null,");
+    const required = input.requiredReviews();
     try w.print("\"add_eval_required\":{},\"reduce_eval_required\":{},", .{ required.add_eval_required, required.reduce_eval_required });
     // Legacy JSON aliases share the same capacity rule, never weight/streak bands.
     try w.print("\"position_tension\":{},\"cash_tension\":{}", .{ required.reduce_eval_required, required.add_eval_required });

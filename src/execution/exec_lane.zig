@@ -29,6 +29,11 @@ const demo_runner = @import("demo_runner.zig");
 const operator = @import("operator.zig");
 const planner = @import("planner.zig");
 const proposal = @import("../agent/proposal.zig");
+const params = @import("../params/dynamic.zig");
+const params_store = @import("../params/store.zig");
+const admission = @import("../risk/admission.zig");
+const guard = @import("../risk/guardrails.zig");
+const journal = @import("../observability/journal.zig");
 const gate = @import("../risk/gate.zig");
 const web_cache = @import("../web/cache.zig");
 
@@ -81,6 +86,11 @@ pub const Reply = struct {
 pub const AgentJob = struct {
     decision_id: FixedText(64) = .{},
     requested_weight: Decimal,
+    /// A later snapshot may shrink the admitted target, never expand it.
+    decision_ceiling: Decimal,
+    params: params_store.Snapshot,
+    macro_driven: bool = false,
+    trend: guard.Trend = .{},
     order_type: proposal.OrderPolicyType,
     urgency: Decimal,
     max_wait_ms: u32,
@@ -311,7 +321,10 @@ pub const ExecLane = struct {
         // Authoritative balances right before the decision is admitted.
         operator.refreshBeforeAdmission(e.gpa, e.okx, e.cfg, e.engine, e.refresher, false);
         const snap = e.engine.snapshot();
-        const adm = gate.shadowAdmit(snap, snap.version, job.requested_weight, e.cfg, nowMs());
+        const now = nowMs();
+        const stress = params.stressOf(e.cfg, job.params.params);
+        const target = Decimal.min(job.decision_ceiling, job.params.params.applyPositionCap(job.requested_weight));
+        const adm = gate.shadowAdmitWith(snap, snap.version, target, e.cfg, stress, now);
         reply.exec_version = snap.version;
         reply.verdict.set(adm.verdict_txt);
         reply.reason.set(adm.reason_txt);
@@ -322,6 +335,10 @@ pub const ExecLane = struct {
         reply.stress_equity.set(decFmt(&b2, adm.stress_equity));
         reply.floor.set(decFmt(&b3, adm.floor));
 
+        if (adm.approved() and guardrailBlocks(e, job, snap, adm, stress, now)) {
+            reply.note.set("guardrail_block");
+            return;
+        }
         const note = demo_runner.tryDemoExecute(
             e.gpa,
             e.okx,
@@ -338,9 +355,51 @@ pub const ExecLane = struct {
             e.instrument,
             snap,
             .{ .type = job.order_type, .urgency = job.urgency, .max_wait_ms = job.max_wait_ms },
-            .{ .requested_weight = job.requested_weight, .abort = &self.agent_blocked },
+            .{ .agent_policy = .{ .version_id = job.params.version_id, .stress = stress }, .abort = &self.agent_blocked },
         );
         reply.note.set(note);
         self.dirty.store(true, .release);
     }
 };
+
+/// Check voluntary-trade vetoes on the actual admitted size and the serialized
+/// lane's current ledger, not the pre-queue snapshot. Exits have their own path.
+fn guardrailBlocks(e: operator.Env, job: AgentJob, snap: state.PortfolioState, adm: gate.ShadowAdmission, stress: admission.StressParams, now: i64) bool {
+    const held = admission.heldExposure(gate.admissionView(snap, now), e.cfg.max_drawdown, stress) catch return true;
+    const flat_reentry = adm.recovery_budget and snap.btc_total.isZero();
+    const history = recentActivity(e.db, now);
+    // Never grant the small-entry exception without being able to check the
+    // frequency guards. Other trades retain the existing best-effort history.
+    const reason = if (flat_reentry and history == null) "history_unavailable" else blk: {
+        const verdict = guard.evaluate(job.params.params.guardOf(e.cfg.min_trade_notional), .{
+            .now_ms = now,
+            .equity = snap.conservative_equity,
+            .drawdown = snap.drawdown,
+            .current_weight = held.weight,
+            .target_weight = adm.admitted_weight,
+            .flat_reentry = flat_reentry,
+            .macro_driven = job.macro_driven,
+            .trend = job.trend,
+            .recent = history orelse .{},
+            .exempt = snap.risk_mode != .normal or held.breaches,
+        });
+        if (verdict == .allow) return false;
+        break :blk verdict.text();
+    };
+    var buf: [512]u8 = undefined;
+    const payload = std.fmt.bufPrint(&buf, "{{\"reason\":\"{s}\",\"current_weight\":\"{f}\",\"admitted_weight\":\"{f}\",\"requested_weight\":\"{f}\",\"agent_decisions_24h\":{d},\"trend_known\":{},\"trend_broken\":{}}}", .{ reason, held.weight, adm.admitted_weight, job.requested_weight, (history orelse guard.Recent{}).decisions_24h, job.trend.known, job.trend.broken() }) catch "{}";
+    journal.logEventPayload(e.events_repo, e.engine, "EXEC_GUARDRAIL", "execution", "INFO", e.cfg, payload);
+    return true;
+}
+
+fn recentActivity(db: *storage.Db, now: i64) ?guard.Recent {
+    var buf: [40]u8 = undefined;
+    const since = clock.formatRfc3339Ms(now - guard.day_ms, &buf) catch return null;
+    const act = storage.OrdersRepo.recentTradeActivity(db, since) catch return null;
+    var recent = guard.Recent{ .decisions_24h = act.agent_decisions };
+    if (act.last_side.get().len > 0) {
+        recent.last_side = if (std.mem.eql(u8, act.last_side.get(), "buy")) .buy else .sell;
+        recent.last_ms = clock.parseRfc3339Ms(act.last_ts.get()) catch return null;
+    }
+    return recent;
+}

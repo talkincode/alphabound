@@ -12,6 +12,7 @@ const storage = @import("../storage/db.zig");
 const okx_rest = @import("../exchange/okx/rest.zig");
 const demo_runner = @import("demo_runner.zig");
 const exec_lane = @import("exec_lane.zig");
+const params_store = @import("../params/store.zig");
 const planner = @import("planner.zig");
 const risk_sm = @import("../risk/state_machine.zig");
 const fake_okx = @import("../testing/fake_okx.zig");
@@ -38,6 +39,7 @@ const Rig = struct {
     main_okx: okx_rest.Client,
     lane: exec_lane.ExecLane = .{},
     ticks: u64 = 0,
+    params: params_store.Snapshot = undefined,
 
     fn makeClient(ctx: ?*anyopaque, gpa: std.mem.Allocator, io: std.Io) okx_rest.Client {
         _ = gpa;
@@ -80,6 +82,7 @@ const Rig = struct {
             .idle_poll_ms = 2,
             .reconcile_timeout_ms = 5_000,
         });
+        rig.params = try params_store.ensureActive(&rig.lane.db, &rig.cfg, wallMs());
         return rig;
     }
 
@@ -184,6 +187,8 @@ test "a resting limit order never blocks the risk loop and is canceled when exec
     var reply = exec_lane.Reply{};
     var job = exec_lane.AgentJob{
         .requested_weight = d("0.5"),
+        .decision_ceiling = d("0.5"),
+        .params = rig.params,
         .order_type = .limit_only,
         .urgency = d("1"),
         .max_wait_ms = 60_000, // would block a synchronous caller for a minute
@@ -232,6 +237,8 @@ test "a queued agent rebalance that went stale is dropped, not executed late" {
     var reply = exec_lane.Reply{};
     var job = exec_lane.AgentJob{
         .requested_weight = d("0.5"),
+        .decision_ceiling = d("0.5"),
+        .params = rig.params,
         .order_type = .limit_or_market,
         .urgency = d("1"),
         .max_wait_ms = 0,
@@ -256,7 +263,9 @@ test "a fresh agent rebalance runs on the lane with an execution-time admission"
 
     var reply = exec_lane.Reply{};
     var job = exec_lane.AgentJob{
-        .requested_weight = d("0.5"),
+        .requested_weight = d("0.8"),
+        .decision_ceiling = d("0.5"),
+        .params = rig.params,
         .order_type = .limit_or_market,
         .urgency = d("1"),
         .max_wait_ms = 0,
@@ -273,8 +282,58 @@ test "a fresh agent rebalance runs on the lane with an execution-time admission"
     try testing.expect(reply.done.load(.acquire));
     try testing.expectEqualStrings("filled", reply.note.get());
     try testing.expectEqualStrings("APPROVE", reply.verdict.get());
+    try testing.expectEqualStrings("0.5", reply.admitted_weight.get()); // never re-expand the decision-time ceiling
     try testing.expect(reply.exec_version > 0);
     try testing.expectEqual(@as(usize, 1), rig.fake.countCalls(.POST, "/api/v5/trade/order"));
+}
+
+test "near-floor probe on the fake venue uses pinned stress for every partial fill and stays blocked on pause" {
+    const rig = try Rig.create(testing.allocator);
+    defer rig.destroy();
+    rig.seed("904", "0", "100000", "1000");
+    rig.fake.fill_mode = .fraction;
+    // Configure the synthetic parameter row before submitting any work.
+    try rig.lane.db.execAll("UPDATE param_versions SET params_json=json_set(params_json,'$.price_shock','0.10','$.exit_reserve','1') WHERE status='active'");
+    var reply = exec_lane.Reply{};
+    var job = exec_lane.AgentJob{
+        .requested_weight = Decimal.one,
+        .decision_ceiling = d("0.08"),
+        .params = (try params_store.loadActive(&rig.lane.db)).?,
+        .order_type = .limit_or_market,
+        .urgency = Decimal.one,
+        .max_wait_ms = 0,
+        .created_ms = wallMs(),
+        .reply = &reply,
+    };
+    job.decision_id.set("dec_synthetic_probe");
+    rig.lane.setAgentBlocked(true);
+    try testing.expect(rig.lane.submit(.{ .agent = job }, false));
+    try waitJobs(rig, 1);
+    try testing.expectEqualStrings("aborted", reply.note.get());
+    try testing.expectEqual(@as(usize, 0), rig.fake.orders.items.len);
+    rig.lane.setAgentBlocked(false);
+    reply = .{};
+    job.params.version_id += 1; // not the active version: no first leg
+    try testing.expect(rig.lane.submit(.{ .agent = job }, false));
+    try waitJobs(rig, 2);
+    try testing.expectEqualStrings("params_changed", reply.note.get());
+    try testing.expectEqual(@as(usize, 0), rig.fake.orders.items.len);
+    reply = .{};
+    job.params.version_id -= 1;
+    try testing.expect(rig.lane.submit(.{ .agent = job }, false));
+    try waitJobs(rig, 3);
+    try testing.expectEqualStrings("REDUCE", reply.verdict.get());
+    try testing.expectEqualStrings("902.5", reply.floor.get());
+    try testing.expect(rig.fake.orders.items.len >= 2); // exercised a residual replan
+    try testing.expect(rig.fake.btc.gt(Decimal.zero) and rig.fake.btc.lt(d("0.00015")));
+    const proven = try rig.lane.db.queryInt(
+        \\SELECT COUNT(*) FROM events WHERE type='ORDER_INTENT'
+        \\AND json_extract(payload_json,'$.recovery_budget')=1 AND json_extract(payload_json,'$.param_version')=1
+        \\AND json_extract(payload_json,'$.floor_raw')>90200000000
+        \\AND json_extract(payload_json,'$.stress_equity_raw')>=json_extract(payload_json,'$.floor_raw')
+    );
+    try testing.expectEqual(@as(i64, @intCast(rig.fake.orders.items.len)), proven);
+    try testing.expect(rig.engine.snapshot().high_watermark.eql(d("1000")));
 }
 
 test "the lane queue is bounded and tells the sender when it is full" {

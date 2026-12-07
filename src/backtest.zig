@@ -195,7 +195,7 @@ pub fn runWithIndex(
                 .mark_price = bar.open,
                 .high_watermark = hwm,
             };
-            const adm = try admission.admit(snap, .{ .snapshot_version = 1, .target_btc_weight = dc.weight }, c.max_drawdown, stress);
+            const adm = try admission.admitWithPolicy(snap, .{ .snapshot_version = 1, .target_btc_weight = dc.weight }, c.max_drawdown, stress, if (dc.operator) .standard else .agent);
             const admitted: Decimal = switch (adm.verdict) {
                 .approve => |w| w,
                 .approve_reduced => |w| w,
@@ -227,6 +227,7 @@ pub fn runWithIndex(
                     .drawdown = drawdownOf(equity_now, hwm),
                     .current_weight = held.weight,
                     .target_weight = admitted,
+                    .flat_reentry = adm.recovery_budget and btc.isZero(),
                     .macro_driven = dc.macro,
                     .trend = trendAt(daily, bar.ts, closes_buf[0..trend_period], trend_period),
                     .recent = recent,

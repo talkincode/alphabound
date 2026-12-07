@@ -17,6 +17,11 @@ pub const ShadowAdmission = struct {
     admitted_weight: Decimal,
     stress_equity: Decimal,
     floor: Decimal,
+    recovery_budget: bool = false,
+
+    pub fn approved(self: ShadowAdmission) bool {
+        return std.mem.eql(u8, self.verdict_txt, "APPROVE") or std.mem.eql(u8, self.verdict_txt, "REDUCE");
+    }
 };
 
 pub fn defaultStressParams(cfg: *const config.Config) admission.StressParams {
@@ -56,11 +61,10 @@ pub fn shadowAdmit(
     cfg: *const config.Config,
     now_ms: i64,
 ) ShadowAdmission {
-    return shadowAdmitWith(snap, proposal_snapshot_version, target_btc_weight, cfg, defaultStressParams(cfg), now_ms);
+    return evaluate(snap, proposal_snapshot_version, target_btc_weight, cfg, defaultStressParams(cfg), now_ms, .standard);
 }
 
-/// Agent decision path: same kernel, with the active version's shock and reserve.
-/// At the shipped defaults this is identical to `shadowAdmit`.
+/// Agent path: active shock/reserve plus the near-floor voluntary-buy budget.
 pub fn shadowAdmitWith(
     snap: state.PortfolioState,
     proposal_snapshot_version: u64,
@@ -69,12 +73,16 @@ pub fn shadowAdmitWith(
     stress: admission.StressParams,
     now_ms: i64,
 ) ShadowAdmission {
+    return evaluate(snap, proposal_snapshot_version, target_btc_weight, cfg, stress, now_ms, .agent);
+}
+
+fn evaluate(snap: state.PortfolioState, proposal_snapshot_version: u64, target_btc_weight: Decimal, cfg: *const config.Config, stress: admission.StressParams, now_ms: i64, policy: admission.Policy) ShadowAdmission {
     const view = admissionView(snap, now_ms);
     const prop = admission.ProposalView{
         .snapshot_version = proposal_snapshot_version,
         .target_btc_weight = target_btc_weight,
     };
-    const result = admission.admit(view, prop, cfg.max_drawdown, stress) catch {
+    const result = admission.admitWithPolicy(view, prop, cfg.max_drawdown, stress, policy) catch {
         return .{
             .verdict_txt = "ERROR",
             .reason_txt = "admission_math_error",
@@ -86,21 +94,24 @@ pub fn shadowAdmitWith(
     return switch (result.verdict) {
         .approve => |w| .{
             .verdict_txt = "APPROVE",
-            .reason_txt = "ok",
+            .reason_txt = if (result.recovery_budget) "recovery_budget" else "ok",
+            .recovery_budget = result.recovery_budget,
             .admitted_weight = w,
             .stress_equity = result.stress_equity,
             .floor = result.floor,
         },
         .approve_reduced => |w| .{
             .verdict_txt = "REDUCE",
-            .reason_txt = "reduced_to_boundary",
+            .reason_txt = if (result.recovery_budget) "reduced_to_recovery_budget" else "reduced_to_boundary",
+            .recovery_budget = result.recovery_budget,
             .admitted_weight = w,
             .stress_equity = result.stress_equity,
             .floor = result.floor,
         },
         .reject => |r| .{
             .verdict_txt = "REJECT",
-            .reason_txt = r.text(),
+            .reason_txt = if (result.recovery_budget) "insufficient_recovery_budget" else r.text(),
+            .recovery_budget = result.recovery_budget,
             .admitted_weight = Decimal.zero,
             .stress_equity = result.stress_equity,
             .floor = result.floor,
@@ -125,4 +136,30 @@ pub fn exitView(snap: state.PortfolioState, now_ms: i64) admission.ExitView {
 /// Emergency-exit admission for FLATTENING / EXIT_ONLY books (see `admitExit`).
 pub fn exitAdmit(snap: state.PortfolioState, now_ms: i64) admission.ExitVerdict {
     return admission.admitExit(exitView(snap, now_ms));
+}
+
+test "flat near-floor agent buy can fit but cannot spend the entire loss budget" {
+    const D = Decimal;
+    var cfg = try config.parse(std.testing.allocator, "");
+    defer cfg.deinit();
+    const s = state.PortfolioState{
+        .version = 1,
+        .risk_mode = .normal,
+        .reconciled = true,
+        .freshness = .{ .market_last_ms = 100, .account_last_ms = 100 },
+        .high_watermark = D.fromInt(1000),
+        .conservative_equity = D.fromInt(904),
+        .cash_usdt = D.fromInt(904),
+        .bid_price = D.fromInt(100),
+        .mark_price = D.fromInt(100),
+    };
+    var stress = defaultStressParams(&cfg);
+    stress.price_shock = try D.parse("0.10");
+    stress.exit_reserve = D.one;
+    const r = shadowAdmitWith(s, 1, D.one, &cfg, stress, 100);
+    try std.testing.expectEqualStrings("REDUCE", r.verdict_txt);
+    // Synthetic HWM floor 900 + reserve 1. Of the remaining 3, keep 1.5.
+    try std.testing.expect(r.floor.eql(try D.parse("902.5")));
+    try std.testing.expect(r.stress_equity.gte(r.floor));
+    try std.testing.expect(r.admitted_weight.gt(try D.parse("0.01")) and r.admitted_weight.lt(try D.parse("0.02")));
 }
