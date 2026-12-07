@@ -41,6 +41,13 @@ elif [[ -d "$CURRENT" ]]; then
   echo "[install] migrated legacy $CURRENT -> $LEGACY"
 fi
 
+# Inherit the operator's choice only on an in-place upgrade of an existing site.
+# First installs and credential provisioning/rotation still require review.
+existing_site=0
+if [[ -n "$PREV_TARGET" && -x "$PREV_TARGET/alphabound" && -f /etc/alphabound/alphabound.toml && -f /etc/alphabound/secrets.env && "${FORCE_SECRETS:-}" != 1 ]]; then
+  existing_site=1
+fi
+
 # Preserve live site config/bind on upgrade; only seed example on first install.
 if [[ ! -f /etc/alphabound/alphabound.toml ]]; then
   install -m 0644 -o root -g root "$ROOT/etc/alphabound/alphabound.toml" /etc/alphabound/alphabound.toml
@@ -134,10 +141,23 @@ if ! "$RELEASE_DIR/alphabound" --config /etc/alphabound/alphabound.toml --contro
   echo "[install] config preflight failed; previous release left running"
   exit 1
 fi
-# Quiesce before queuing the pause so the old process cannot consume it.
-# Deployment/rollback never implicitly re-enables autonomous buying.
+# Check the actual daemon's durable handoff. Never issue resume (it could
+# release a user pause or even a HALTED latch). An unreadable/missing marker,
+# unknown binary or interrupted shutdown takes the original fail-closed path.
+check_latch() {
+  runuser -u alphabound -- "$RELEASE_DIR/alphabound" --config /etc/alphabound/alphabound.toml --control "$1" >/dev/null 2>&1
+}
+inherit_state=0
+if (( existing_site )) && systemctl is-active --quiet alphabound && check_latch deploy-check-running; then
+  inherit_state=1
+fi
 systemctl stop alphabound
-"$RELEASE_DIR/alphabound" --config /etc/alphabound/alphabound.toml --control pause
+if (( inherit_state )) && check_latch deploy-check-clean; then
+  echo "[install] clean upgrade: keeping the saved operator pause state"
+else
+  "$RELEASE_DIR/alphabound" --config /etc/alphabound/alphabound.toml --control pause
+  echo "[install] protective pause: no verified normal handoff"
+fi
 switch_release "$RELEASE_DIR"
 # Rolling-soak accounting: every deploy restart is recorded so the soak
 # report can separate intentional restarts from crashes.

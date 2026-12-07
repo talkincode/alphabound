@@ -55,6 +55,18 @@ pub fn load(db: *storage.Db, kv: *storage.KvRepo) storage.DbError!State {
     return out;
 }
 
+/// Read-only deploy pre/postcondition. Never synthesize a legacy/default latch:
+/// the same configured database must go from a live session to a clean stop.
+/// The boot path (not the installer) restores the saved operator pause value.
+pub fn deployCheckpointMatches(db: *storage.Db, clean: bool) storage.DbError!bool {
+    var stmt = try db.prepare("SELECT value FROM runtime_kv WHERE key = ?1");
+    defer stmt.finalize();
+    try stmt.bindText(1, key);
+    if (!try stmt.step()) return false;
+    const saved = try parse(stmt.columnText(0));
+    return saved.mode == .normal and saved.clean == clean;
+}
+
 pub fn save(kv: *storage.KvRepo, value: State) storage.DbError!void {
     var buf: [64]u8 = undefined;
     const encoded = std.fmt.bufPrint(&buf, "v1|{d}|{s}|{d}", .{ @intFromBool(value.paused), value.mode.jsonName(), @intFromBool(value.clean) }) catch return error.StepFailed;
@@ -82,6 +94,29 @@ test "safety checkpoints retain halt/pause and reject malformed data" {
     try kv.put(key, "v1|0|UNKNOWN|1", "synthetic-time");
     try std.testing.expectError(error.StepFailed, load(&db, &kv));
 }
+test "a deploy may inherit either operator choice only across a normal, clean handoff" {
+    var db = try storage.Db.open(":memory:");
+    defer db.close();
+    var kv = try storage.KvRepo.init(&db);
+    defer kv.deinit();
+    try std.testing.expect(!try deployCheckpointMatches(&db, false)); // no marker, even on an empty DB
+    for ([_]bool{ false, true }) |paused| {
+        try save(&kv, .{ .paused = paused, .mode = .normal, .clean = false });
+        try std.testing.expect(try deployCheckpointMatches(&db, false));
+        try std.testing.expect(!try deployCheckpointMatches(&db, true)); // crash / unfinished drain
+        try save(&kv, .{ .paused = paused, .mode = .normal, .clean = true });
+        try std.testing.expect(try deployCheckpointMatches(&db, true));
+        try std.testing.expect(!try deployCheckpointMatches(&db, false)); // stale marker at preflight
+        try std.testing.expectEqual(paused, (try load(&db, &kv)).paused);
+    }
+    for ([_]risk.RiskMode{ .exit_only, .flattening, .halted }) |mode| {
+        try save(&kv, .{ .mode = mode, .clean = true });
+        try std.testing.expect(!try deployCheckpointMatches(&db, true));
+    }
+    try kv.put(key, "bad", "synthetic-time");
+    try std.testing.expectError(error.StepFailed, deployCheckpointMatches(&db, true));
+}
+
 test "legacy halt is not cleared by a later normal health event" {
     var db = try storage.Db.open(":memory:");
     defer db.close();

@@ -2193,6 +2193,19 @@ fn runControlCli(io: std.Io, cmd_name: []const u8, db_path: []const u8) u8 {
         return 0;
     }
 
+    // Installer predicates, not daemon commands. Exit status is the interface;
+    // do not infer safety from a possibly stale dashboard or control.state file.
+    const check_clean = std.mem.eql(u8, cmd_name, "deploy-check-clean");
+    if (check_clean or std.mem.eql(u8, cmd_name, "deploy-check-running")) {
+        var pending: [256]u8 = undefined;
+        if ((ab.admin_control.readFile(io, cpath, &pending) catch return 1).len != 0) return 1;
+        var db_buf: [640]u8 = undefined;
+        const path = std.fmt.bufPrintZ(&db_buf, "{s}", .{db_path}) catch return 1;
+        var db = ab.storage.Db.openReadOnly(path) catch return 1;
+        defer db.close();
+        return if (ab.safety.deployCheckpointMatches(&db, check_clean) catch false) 0 else 1;
+    }
+
     const parsed = ab.admin_control.parseControlArg(cmd_name);
     const cmd = parsed.cmd orelse {
         std.debug.print("[control] unknown cmd '{s}' (pause|resume|reconcile|cancel-all|flatten|target-weight=0.05|shutdown|status)\n", .{cmd_name});

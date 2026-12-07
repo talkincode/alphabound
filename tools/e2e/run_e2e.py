@@ -421,6 +421,43 @@ def scenario_safety_latches_survive_restart(binpath, workdir):
             process.stop()
 
 
+def scenario_deploy_handoff(binpath, workdir):
+    """The installer's read-only probes never change the operator choice."""
+    ctl("reset")
+    dm = Daemon(binpath, workdir, "handoff")
+    # Exercise control / shutdown only; no model requests or trades are needed.
+    with open(dm.cfg) as f:
+        text = f.read().replace("enabled = true", "enabled = false")
+    with open(dm.cfg, "w") as f:
+        f.write(text)
+
+    def matches(phase):
+        return subprocess.run([dm.bin, "--config", dm.cfg, "--control", "deploy-check-" + phase],
+                              cwd=dm.dir, env=dm.env(), stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=5).returncode == 0
+
+    try:
+        assert not matches("clean") and not os.path.exists(dm.db)  # no implicit DB creation
+        dm.start("initial")
+        for paused in (False, True):
+            web_ready(dm)
+            if paused:
+                dm.control("pause")
+            wait_for(lambda: dm.api("/api/v1/system").get("paused") is paused, 10, "pre-deploy pause state")
+            wait_for(lambda: matches("running"), 15, "durable NORMAL session")
+            assert not matches("clean")
+            dm.stop()
+            assert matches("clean") and not matches("running")
+            dm.start("paused" if paused else "unpaused")  # no pause or resume command on handoff
+            web_ready(dm)
+            wait_for(lambda: dm.api("/api/v1/system").get("paused") is paused, 10, "inherited pause state")
+        assert not dm.events("ADMIN_RESUMED") and len(dm.events("ADMIN_PAUSED")) == 1
+        assert vstate()["post_order_calls"] == 0
+        evidence("deploy", "clean upgrades inherited both operator choices without sending resume")
+    finally:
+        dm.stop()
+
+
 def scenario_slow_http_client(binpath, workdir):
     """An idle header or incomplete POST must not monopolize HTTP or survive
     the request deadline. Auth and cache rendering remain serialized safely."""
@@ -454,6 +491,7 @@ SCENARIOS = {
     "network_stall": scenario_network_stalls,
     "accounting_quarantine": scenario_accounting_quarantine,
     "safety_restart": scenario_safety_latches_survive_restart,
+    "deploy_handoff": scenario_deploy_handoff,
     "slow_http": scenario_slow_http_client,
     "foreign_order_exit": scenario_foreign_order_exit,
     "slow_model": scenario_slow_model_risk_and_flatten,

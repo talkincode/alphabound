@@ -58,6 +58,13 @@ append leaves the marker for the next boot. The decision context treats the
 brief expected health-check gap adjacent to this event as maintenance, not
 trading risk.
 
+A routine upgrade of an active site keeps its operator pause choice. The installer
+checks the durable NORMAL checkpoint before stopping the service and again for a
+clean drain afterward. It never sends `resume`. A first install, an unverified
+handoff, credential rotation or automatic rollback still queues a protective
+pause. Readiness is not authorization to trade; the normal risk and recovery
+gates still run on startup.
+
 Unit hardens: `NoNewPrivileges`, `PrivateTmp`, `ProtectSystem=strict`,
 `ReadWritePaths=/var/lib/alphabound`.
 
