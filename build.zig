@@ -76,6 +76,15 @@ pub fn build(b: *std.Build) void {
     mod.addAnonymousImport("migration_0014", .{
         .root_source_file = b.path("migrations/0014_strategy_reviews.sql"),
     });
+    mod.addAnonymousImport("migration_0016", .{
+        .root_source_file = b.path("migrations/0016_writing.sql"),
+    });
+    mod.addAnonymousImport("writing_article_prompt", .{
+        .root_source_file = b.path("prompts/research_article.md"),
+    });
+    mod.addAnonymousImport("writing_journal_prompt", .{
+        .root_source_file = b.path("prompts/trading_journal.md"),
+    });
     mod.addAnonymousImport("favicon_svg", .{
         .root_source_file = b.path("dashboard/favicon.svg"),
     });

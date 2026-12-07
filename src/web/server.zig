@@ -17,6 +17,7 @@ const params_store = @import("../params/store.zig");
 const params_dynamic = @import("../params/dynamic.zig");
 const params_backtest = @import("../params/backtest_api.zig");
 const strategy_review = @import("../params/strategy_review.zig");
+const writing = @import("../writing/writing.zig");
 const app_config = @import("../config.zig");
 
 const favicon_svg: []const u8 = @embedFile("favicon_svg");
@@ -108,6 +109,13 @@ pub const Context = struct {
     /// tests that do not start the review lane.
     strategy_review_kick: ?*std.atomic.Value(bool) = null,
     strategy_review_running: ?*std.atomic.Value(bool) = null,
+    /// Private writing lane controls (authenticated routes only; never public).
+    writing_kick_article: ?*std.atomic.Value(bool) = null,
+    writing_kick_journal: ?*std.atomic.Value(bool) = null,
+    writing_running: ?*std.atomic.Value(bool) = null,
+    writing_enabled: bool = true,
+    writing_daily_article_limit: u32 = 2,
+    writing_daily_journal_limit: u32 = 6,
     /// Intel ingest mailbox; null = ingest unavailable.
     intel_inbox: ?*intel_inbox.Inbox = null,
     /// HMAC key for alphabound.intel.v1; empty = ingest disabled.
@@ -291,6 +299,9 @@ pub fn handleReq(buf: []u8, req: RequestInfo, ctx: Context) Response {
     if (method == .POST and std.mem.eql(u8, path, "/api/v1/review/strategy")) {
         return handleStrategyReviewPost(ctx);
     }
+    if (method == .POST and std.mem.eql(u8, path, "/api/v1/writing/trigger")) {
+        return handleWritingTriggerPost(req, ctx);
+    }
     // --- review (复盘) POST mailbox: analysis-only, never touches trading ---
     if (method == .POST and std.mem.startsWith(u8, path, "/api/v1/review/")) {
         return handleReviewPost(req, path, ctx);
@@ -341,6 +352,9 @@ pub fn handleReq(buf: []u8, req: RequestInfo, ctx: Context) Response {
     if (std.mem.eql(u8, path, "/api/v1/review/analytics")) return copyBody(buf, ctx.analytics_json);
     if (std.mem.eql(u8, path, "/api/v1/review/periodic")) return copyBody(buf, ctx.periodic_json);
     if (std.mem.eql(u8, path, "/api/v1/review/strategy")) return handleStrategyReviewGet(buf, req, ctx);
+    if (std.mem.eql(u8, path, "/api/v1/writing/articles")) return handleWritingArticlesGet(buf, req, ctx);
+    if (std.mem.eql(u8, path, "/api/v1/writing/journals")) return handleWritingJournalsGet(buf, req, ctx);
+    if (std.mem.eql(u8, path, "/api/v1/writing/status")) return handleWritingStatusGet(buf, req, ctx);
     if (std.mem.eql(u8, path, "/api/v1/audit")) return copyBody(buf, ctx.audit_json);
     if (std.mem.eql(u8, path, "/api/v1/llm/errors")) return listLlmErrors(buf, ctx.llm_errors_json, req.target);
     if (std.mem.eql(u8, path, "/api/v1/statistics")) return copyBody(buf, ctx.statistics_json);
@@ -452,6 +466,116 @@ fn handleStrategyReviewPost(ctx: Context) Response {
     }
     kick.store(true, .release);
     return .{ .status = .accepted, .body = "{\"ok\":true,\"queued\":true}" };
+}
+
+fn handleWritingTriggerPost(req: RequestInfo, ctx: Context) Response {
+    const want_article = std.mem.indexOf(u8, req.body, "\"article\"") != null;
+    const want_journal = std.mem.indexOf(u8, req.body, "\"journal\"") != null;
+    if (!want_article and !want_journal) {
+        return .{ .status = .bad_request, .body = "{\"error\":\"invalid_kind\",\"hint\":\"use article or journal\"}" };
+    }
+    const kick = if (want_article)
+        (ctx.writing_kick_article orelse return .{ .status = .service_unavailable, .body = "{\"error\":\"writing_unavailable\"}" })
+    else
+        (ctx.writing_kick_journal orelse return .{ .status = .service_unavailable, .body = "{\"error\":\"writing_unavailable\"}" });
+
+    if (ctx.writing_running) |running| {
+        if (running.load(.acquire)) {
+            return .{ .status = .conflict, .body = "{\"error\":\"pending\",\"hint\":\"writing_already_running\"}" };
+        }
+    }
+    kick.store(true, .release);
+    if (want_article) {
+        return .{ .status = .accepted, .body = "{\"ok\":true,\"queued\":true,\"kind\":\"article\"}" };
+    }
+    return .{ .status = .accepted, .body = "{\"ok\":true,\"queued\":true,\"kind\":\"journal\"}" };
+}
+
+fn parseWritingLimit(target: []const u8) i64 {
+    if (queryParam(target, "limit")) |raw| {
+        if (std.fmt.parseInt(i64, raw, 10)) |n| {
+            return std.math.clamp(n, 1, 100);
+        } else |_| {}
+    }
+    return 30;
+}
+
+fn handleWritingArticlesGet(buf: []u8, req: RequestInfo, ctx: Context) Response {
+    if (ctx.param_db_path.len == 0) {
+        return .{ .status = .ok, .body = "[]" };
+    }
+    var database = db.Db.open(ctx.param_db_path) catch {
+        return .{ .status = .service_unavailable, .body = "{\"error\":\"writing_unavailable\"}" };
+    };
+    defer database.close();
+    const limit = parseWritingLimit(req.target);
+    const body = db.WritingRepo.listArticlesJson(&database, buf, limit) catch {
+        return .{ .status = .internal_server_error, .body = "{\"error\":\"writing_query_failed\"}" };
+    };
+    return .{ .status = .ok, .body = body };
+}
+
+fn handleWritingJournalsGet(buf: []u8, req: RequestInfo, ctx: Context) Response {
+    if (ctx.param_db_path.len == 0) {
+        return .{ .status = .ok, .body = "[]" };
+    }
+    var database = db.Db.open(ctx.param_db_path) catch {
+        return .{ .status = .service_unavailable, .body = "{\"error\":\"writing_unavailable\"}" };
+    };
+    defer database.close();
+    const limit = parseWritingLimit(req.target);
+    const body = db.WritingRepo.listJournalsJson(&database, buf, limit) catch {
+        return .{ .status = .internal_server_error, .body = "{\"error\":\"writing_query_failed\"}" };
+    };
+    return .{ .status = .ok, .body = body };
+}
+
+fn handleWritingStatusGet(buf: []u8, req: RequestInfo, ctx: Context) Response {
+    const running = if (ctx.writing_running) |r| r.load(.acquire) else false;
+    var day_buf: [10]u8 = undefined;
+    const now_ms = if (req.now_ms > 0) req.now_ms else clock.SystemClock.clock().wallMs();
+    const day = writing.shanghaiDay(now_ms, &day_buf);
+
+    var articles_today: i64 = 0;
+    var journals_today: i64 = 0;
+    var last_status_buf: [256]u8 = undefined;
+    var last_status: []const u8 = "";
+
+    if (ctx.param_db_path.len > 0) {
+        if (db.Db.open(ctx.param_db_path)) |opened| {
+            var database = opened;
+            defer database.close();
+            articles_today = db.WritingRepo.countArticlesForDay(&database, day) catch 0;
+            journals_today = db.WritingRepo.countJournalsForDay(&database, day) catch 0;
+            if (database.prepare("SELECT value FROM runtime_kv WHERE key = 'writing_last_status'")) |opened_stmt| {
+                var stmt = opened_stmt;
+                defer stmt.finalize();
+                if (stmt.step() catch false) {
+                    const v = stmt.columnText(0);
+                    const n = @min(v.len, last_status_buf.len);
+                    @memcpy(last_status_buf[0..n], v[0..n]);
+                    last_status = last_status_buf[0..n];
+                }
+            } else |_| {}
+        } else |_| {}
+    }
+
+    var w: std.Io.Writer = .fixed(buf);
+    w.print(
+        "{{\"private_only\":true,\"day\":\"{s}\",\"auto_enabled\":{},\"running\":{},\"articles_today\":{d},\"daily_article_limit\":{d},\"journals_today\":{d},\"daily_journal_limit\":{d},\"last_status\":",
+        .{
+            day,
+            ctx.writing_enabled,
+            running,
+            articles_today,
+            ctx.writing_daily_article_limit,
+            journals_today,
+            ctx.writing_daily_journal_limit,
+        },
+    ) catch return .{ .status = .internal_server_error, .body = "{\"error\":\"buffer_too_small\"}" };
+    writing.writeJsonString(&w, last_status) catch return .{ .status = .internal_server_error, .body = "{\"error\":\"buffer_too_small\"}" };
+    w.writeByte('}') catch return .{ .status = .internal_server_error, .body = "{\"error\":\"buffer_too_small\"}" };
+    return .{ .status = .ok, .body = w.buffered() };
 }
 
 fn handleStrategyReviewGet(buf: []u8, req: RequestInfo, ctx: Context) Response {
@@ -2974,4 +3098,113 @@ test "LLM errors API array shape and bounded limit" {
     ctx.auth_cfg = .{ .api_token = "synthetic-test-token" };
     try testing.expectEqual(std.http.Status.unauthorized, handle(&buf, .GET, "/api/v1/llm/errors", ctx).status);
     try testing.expectEqual(std.http.Status.ok, handleReq(&buf, .{ .method = .GET, .target = "/api/v1/llm/errors", .authorization = "Bearer synthetic-test-token", .now_ms = 0 }, ctx).status);
+}
+
+test "private writing API requires auth, lists SQLite records, and triggers lane" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [512]u8 = undefined;
+    const dn = try tmp.dir.realPath(testing.io, &dir_buf);
+    var path_buf: [600]u8 = undefined;
+    const db_path = try std.fmt.bufPrintZ(&path_buf, "{s}/writing.db", .{dir_buf[0..dn]});
+
+    {
+        var database = try db.Db.open(db_path);
+        defer database.close();
+        try db.WritingRepo.insertArticle(&database, .{
+            .id = "art-1",
+            .day = "2026-12-07",
+            .instrument = "BTC-USDT",
+            .title = "今天盘面横盘观察",
+            .category = "行情拆解",
+            .summary = "价格在区间里震荡。",
+            .body = "现货维持在 86500 附近，等待宏观数据。",
+            .key_points_json = "[\"震荡区间\",\"失效条件：放量跌破\"]",
+            .sources_json = "[]",
+            .prediction_json = "null",
+            .trigger_kind = "manual",
+            .quote_price = "86500",
+            .created_at_ms = 1796600000_000,
+        });
+        try db.WritingRepo.insertJournal(&database, .{
+            .id = "jrn-1",
+            .day = "2026-12-07",
+            .instrument = "BTC-USDT",
+            .trigger_kind = "manual",
+            .length_hint = "short",
+            .title = "今天没动手",
+            .mood = "平静",
+            .topic_tag = "随手记",
+            .body = "盘面平稳，继续观察。",
+            .facts_json = "[\"fact_equity\"]",
+            .sources_json = "[]",
+            .prediction_json = "null",
+            .quote_price = "86500",
+            .created_at_ms = 1796600001_000,
+        });
+    }
+
+    var kick_art = std.atomic.Value(bool).init(false);
+    var kick_jrn = std.atomic.Value(bool).init(false);
+    var running = std.atomic.Value(bool).init(false);
+    var buf: [16384]u8 = undefined;
+    var ctx = testCtx();
+    ctx.param_db_path = db_path;
+    ctx.writing_kick_article = &kick_art;
+    ctx.writing_kick_journal = &kick_jrn;
+    ctx.writing_running = &running;
+    ctx.auth_cfg = .{ .api_token = "synthetic-writing-token" };
+
+    // Must never be public: unauthenticated requests get 401.
+    try testing.expectEqual(std.http.Status.unauthorized, handle(&buf, .GET, "/api/v1/writing/articles", ctx).status);
+    try testing.expectEqual(std.http.Status.unauthorized, handle(&buf, .GET, "/api/v1/writing/journals", ctx).status);
+    try testing.expectEqual(std.http.Status.unauthorized, handle(&buf, .GET, "/api/v1/writing/status", ctx).status);
+    try testing.expectEqual(std.http.Status.unauthorized, handleReq(&buf, .{
+        .method = .POST,
+        .target = "/api/v1/writing/trigger",
+        .body = "{\"kind\":\"article\"}",
+        .now_ms = 1796600002_000,
+    }, ctx).status);
+
+    // Authenticated GET returns stored private records.
+    const art_resp = handleReq(&buf, .{
+        .method = .GET,
+        .target = "/api/v1/writing/articles?limit=10",
+        .authorization = "Bearer synthetic-writing-token",
+        .now_ms = 1796600002_000,
+    }, ctx);
+    try testing.expectEqual(std.http.Status.ok, art_resp.status);
+    try testing.expect(std.mem.indexOf(u8, art_resp.body, "\"id\":\"art-1\"") != null);
+
+    const jrn_resp = handleReq(&buf, .{
+        .method = .GET,
+        .target = "/api/v1/writing/journals?limit=10",
+        .authorization = "Bearer synthetic-writing-token",
+        .now_ms = 1796600002_000,
+    }, ctx);
+    try testing.expectEqual(std.http.Status.ok, jrn_resp.status);
+    try testing.expect(std.mem.indexOf(u8, jrn_resp.body, "\"id\":\"jrn-1\"") != null);
+
+    const st_resp = handleReq(&buf, .{
+        .method = .GET,
+        .target = "/api/v1/writing/status",
+        .authorization = "Bearer synthetic-writing-token",
+        .now_ms = 1796600002_000,
+    }, ctx);
+    try testing.expectEqual(std.http.Status.ok, st_resp.status);
+    try testing.expect(std.mem.indexOf(u8, st_resp.body, "\"private_only\":true") != null);
+    try testing.expect(std.mem.indexOf(u8, st_resp.body, "\"articles_today\":1") != null);
+    try testing.expect(std.mem.indexOf(u8, st_resp.body, "\"journals_today\":1") != null);
+
+    // Authenticated POST queues the requested writing kind.
+    const trig_resp = handleReq(&buf, .{
+        .method = .POST,
+        .target = "/api/v1/writing/trigger",
+        .authorization = "Bearer synthetic-writing-token",
+        .body = "{\"kind\":\"journal\"}",
+        .now_ms = 1796600002_000,
+    }, ctx);
+    try testing.expectEqual(std.http.Status.accepted, trig_resp.status);
+    try testing.expect(kick_jrn.load(.acquire));
+    try testing.expect(!kick_art.load(.acquire));
 }

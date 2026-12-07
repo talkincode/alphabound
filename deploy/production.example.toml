@@ -105,3 +105,14 @@ timeout_ms = 180000           # min 30000
 # Prefer 127.0.0.1 and SSH tunnel; use 0.0.0.0 only on trusted private networks.
 bind = "127.0.0.1:8080"
 static_dir = "/opt/alphabound/ui/current"
+
+# Private research articles & trading journals (never public; served only
+# behind authenticated Dashboard APIs). Enabled by default when LLM is configured.
+# [writing]
+# enabled = true
+# article_interval_ms = 86400000      # 24h (0 disables auto articles; min 3600000)
+# journal_interval_ms = 14400000      # 4h  (0 disables auto journals; min 1800000)
+# journal_min_interval_ms = 5400000   # 90m cooldown between journals
+# daily_article_limit = 2
+# daily_journal_limit = 6
+# timeout_ms = 180000                 # min 30000

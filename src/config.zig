@@ -163,6 +163,16 @@ pub const Config = struct {
     /// Cadence for the automatic round. 0 leaves the schedule idle; a manual
     /// trigger still runs. Default is one day. Floor is one hour.
     strategy_review_interval_ms: u32 = 86_400_000,
+    // [writing] — private research articles & trading journals (never public).
+    // Enabled by default when an LLM is configured; set `enabled = false` to
+    // keep manual-only triggering from the authenticated Dashboard.
+    writing_enabled: bool = true,
+    writing_article_interval_ms: u32 = 86_400_000, // 24h
+    writing_journal_interval_ms: u32 = 14_400_000, // 4h
+    writing_journal_min_interval_ms: u32 = 5_400_000, // 90m cooldown
+    writing_daily_article_limit: u32 = 2,
+    writing_daily_journal_limit: u32 = 6,
+    writing_timeout_ms: u32 = 180_000,
     /// When true, after a valid proposal run a second LLM reflection call
     /// (structured memory_ops). Fail-closed → deterministic fallback.
     agent_llm_reflection: bool = true,
@@ -289,7 +299,7 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8) ConfigError!Config {
         if (line[0] == '[') {
             if (line[line.len - 1] != ']') return error.SyntaxError;
             section = line[1 .. line.len - 1];
-            const known = [_][]const u8{ "app", "exchange", "risk", "agent", "storage", "web", "audit", "review" };
+            const known = [_][]const u8{ "app", "exchange", "risk", "agent", "storage", "web", "audit", "review", "writing" };
             var ok = false;
             for (known) |k| {
                 if (std.mem.eql(u8, section, k)) ok = true;
@@ -584,6 +594,27 @@ fn applyKey(a: std.mem.Allocator, cfg: *Config, section: []const u8, key: []cons
         } else if (std.mem.eql(u8, key, "strategy_interval_ms")) {
             cfg.strategy_review_interval_ms = parseInt(u32, val) catch return error.InvalidValue;
             if (cfg.strategy_review_interval_ms != 0 and cfg.strategy_review_interval_ms < 3_600_000) return error.InvalidValue;
+        } else return error.UnknownKey;
+    } else if (std.mem.eql(u8, section, "writing")) {
+        if (std.mem.eql(u8, key, "enabled")) {
+            cfg.writing_enabled = try parseBool(val);
+        } else if (std.mem.eql(u8, key, "article_interval_ms")) {
+            cfg.writing_article_interval_ms = parseInt(u32, val) catch return error.InvalidValue;
+            if (cfg.writing_article_interval_ms != 0 and cfg.writing_article_interval_ms < 3_600_000) return error.InvalidValue;
+        } else if (std.mem.eql(u8, key, "journal_interval_ms")) {
+            cfg.writing_journal_interval_ms = parseInt(u32, val) catch return error.InvalidValue;
+            if (cfg.writing_journal_interval_ms != 0 and cfg.writing_journal_interval_ms < 1_800_000) return error.InvalidValue;
+        } else if (std.mem.eql(u8, key, "journal_min_interval_ms")) {
+            cfg.writing_journal_min_interval_ms = parseInt(u32, val) catch return error.InvalidValue;
+        } else if (std.mem.eql(u8, key, "daily_article_limit")) {
+            cfg.writing_daily_article_limit = parseInt(u32, val) catch return error.InvalidValue;
+            if (cfg.writing_daily_article_limit == 0 or cfg.writing_daily_article_limit > 20) return error.InvalidValue;
+        } else if (std.mem.eql(u8, key, "daily_journal_limit")) {
+            cfg.writing_daily_journal_limit = parseInt(u32, val) catch return error.InvalidValue;
+            if (cfg.writing_daily_journal_limit == 0 or cfg.writing_daily_journal_limit > 30) return error.InvalidValue;
+        } else if (std.mem.eql(u8, key, "timeout_ms")) {
+            cfg.writing_timeout_ms = parseInt(u32, val) catch return error.InvalidValue;
+            if (cfg.writing_timeout_ms < 30_000) return error.InvalidValue;
         } else return error.UnknownKey;
     } else {
         return error.UnknownSection;

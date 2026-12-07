@@ -1256,6 +1256,37 @@ pub fn main(init: std.process.Init) !u8 {
             std.process.exit(0);
         }
     }
+    web_state.writing_daily_article_limit = cfg.writing_daily_article_limit;
+    web_state.writing_daily_journal_limit = cfg.writing_daily_journal_limit;
+    var writing_lane = ab.writing_lane.Lane{
+        .gpa = gpa,
+        .io = io,
+        .db_path = db_path,
+        .cfg = .{
+            .enabled = cfg.writing_enabled,
+            .instrument = cfg.instrument,
+            .article_interval_ms = cfg.writing_article_interval_ms,
+            .journal_interval_ms = cfg.writing_journal_interval_ms,
+            .journal_min_interval_ms = cfg.writing_journal_min_interval_ms,
+            .daily_article_limit = cfg.writing_daily_article_limit,
+            .daily_journal_limit = cfg.writing_daily_journal_limit,
+            .timeout_ms = cfg.writing_timeout_ms,
+            .llm_base_url = if (llm_env) |l| l.base_url else "",
+            .llm_api_key = if (llm_env) |l| l.api_key else "",
+            .llm_model = if (llm_env) |l| l.model else "",
+        },
+        .web = &web_state,
+    };
+    writing_lane.start() catch |err| {
+        std.debug.print("[boot] FATAL writing lane: {t}\n", .{err});
+        return 1;
+    };
+    defer {
+        if (!writing_lane.shutdown(10_000)) {
+            std.debug.print("[shutdown] writing lane still busy — exiting without join\n", .{});
+            std.process.exit(0);
+        }
+    }
 
     while (!shutdown_requested.load(.acquire)) {
         if (cli.max_ticks > 0 and tick_count >= cli.max_ticks) break;

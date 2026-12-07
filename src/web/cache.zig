@@ -140,6 +140,13 @@ pub const WebState = struct {
     /// trading loop; the web thread only sets the flag.
     strategy_review_kick: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     strategy_review_running: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Private writing lane controls (never public).
+    writing_kick_article: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    writing_kick_journal: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    writing_running: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    writing_enabled: bool = true,
+    writing_daily_article_limit: u32 = 2,
+    writing_daily_journal_limit: u32 = 6,
     /// Dashboard / MCP auth (optional; empty token = open).
     auth_cfg: web_auth.Config = .{},
     cred_store: ?*web_auth.CredStore = null,
@@ -381,6 +388,12 @@ pub const WebState = struct {
                     .param_min_trade_notional = self.param_min_trade_notional,
                     .strategy_review_kick = &self.strategy_review_kick,
                     .strategy_review_running = &self.strategy_review_running,
+                    .writing_kick_article = &self.writing_kick_article,
+                    .writing_kick_journal = &self.writing_kick_journal,
+                    .writing_running = &self.writing_running,
+                    .writing_enabled = self.writing_enabled,
+                    .writing_daily_article_limit = self.writing_daily_article_limit,
+                    .writing_daily_journal_limit = self.writing_daily_journal_limit,
                     .index_html = self.index_html,
                     .auth_cfg = self.auth_cfg,
                     .cred_store = self.cred_store,

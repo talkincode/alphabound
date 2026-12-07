@@ -36,6 +36,7 @@ const migration_0012: [:0]const u8 = @embedFile("migration_0012");
 const migration_0013: [:0]const u8 = @embedFile("migration_0013");
 const migration_0015: [:0]const u8 = @embedFile("migration_0015");
 const migration_0014: [:0]const u8 = @embedFile("migration_0014");
+const migration_0016: [:0]const u8 = @embedFile("migration_0016");
 const intel = @import("../intel/protocol.zig");
 
 /// Ordered list of migrations; user_version tracks the applied count.
@@ -55,6 +56,7 @@ const migrations = [_][:0]const u8{
     migration_0013,
     migration_0014,
     migration_0015,
+    migration_0016,
 };
 
 /// Expected user_version for a fully migrated database (restore drills).
@@ -3737,6 +3739,288 @@ fn writeJsonEscaped(w: *std.Io.Writer, s: []const u8) error{WriteFailed}!void {
         }
     }
 }
+
+pub const ResearchArticleRow = struct {
+    id: []const u8,
+    day: []const u8,
+    instrument: []const u8,
+    title: []const u8,
+    category: []const u8,
+    summary: []const u8,
+    body: []const u8,
+    key_points_json: []const u8 = "[]",
+    sources_json: []const u8 = "[]",
+    prediction_json: []const u8 = "null",
+    trigger_kind: []const u8 = "schedule",
+    quote_price: []const u8 = "",
+    created_at_ms: i64,
+};
+
+pub const TradingJournalRow = struct {
+    id: []const u8,
+    day: []const u8,
+    instrument: []const u8,
+    trigger_kind: []const u8,
+    length_hint: []const u8 = "medium",
+    title: []const u8,
+    mood: []const u8,
+    topic_tag: []const u8,
+    body: []const u8,
+    facts_json: []const u8 = "[]",
+    sources_json: []const u8 = "[]",
+    prediction_json: []const u8 = "null",
+    quote_price: []const u8 = "",
+    created_at_ms: i64,
+};
+
+/// Private research articles & trading journals repository (never exposed publicly).
+pub const WritingRepo = struct {
+    pub fn insertArticle(db: *Db, row: ResearchArticleRow) DbError!void {
+        var stmt = try db.prepare(
+            \\INSERT INTO research_articles
+            \\  (id, day, instrument, title, category, summary, body,
+            \\   key_points_json, sources_json, prediction_json, trigger_kind,
+            \\   quote_price, created_at_ms)
+            \\VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+        );
+        defer stmt.finalize();
+        try stmt.bindText(1, row.id);
+        try stmt.bindText(2, row.day);
+        try stmt.bindText(3, row.instrument);
+        try stmt.bindText(4, row.title);
+        try stmt.bindText(5, row.category);
+        try stmt.bindText(6, row.summary);
+        try stmt.bindText(7, row.body);
+        try stmt.bindText(8, row.key_points_json);
+        try stmt.bindText(9, row.sources_json);
+        try stmt.bindText(10, row.prediction_json);
+        try stmt.bindText(11, row.trigger_kind);
+        try stmt.bindText(12, row.quote_price);
+        try stmt.bindInt(13, row.created_at_ms);
+        _ = try stmt.stepCritical();
+    }
+
+    pub fn insertJournal(db: *Db, row: TradingJournalRow) DbError!void {
+        var stmt = try db.prepare(
+            \\INSERT INTO trading_journals
+            \\  (id, day, instrument, trigger_kind, length_hint, title, mood,
+            \\   topic_tag, body, facts_json, sources_json, prediction_json,
+            \\   quote_price, created_at_ms)
+            \\VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+        );
+        defer stmt.finalize();
+        try stmt.bindText(1, row.id);
+        try stmt.bindText(2, row.day);
+        try stmt.bindText(3, row.instrument);
+        try stmt.bindText(4, row.trigger_kind);
+        try stmt.bindText(5, row.length_hint);
+        try stmt.bindText(6, row.title);
+        try stmt.bindText(7, row.mood);
+        try stmt.bindText(8, row.topic_tag);
+        try stmt.bindText(9, row.body);
+        try stmt.bindText(10, row.facts_json);
+        try stmt.bindText(11, row.sources_json);
+        try stmt.bindText(12, row.prediction_json);
+        try stmt.bindText(13, row.quote_price);
+        try stmt.bindInt(14, row.created_at_ms);
+        _ = try stmt.stepCritical();
+    }
+
+    pub fn countArticlesForDay(db: *Db, day: []const u8) DbError!i64 {
+        var stmt = try db.prepare("SELECT COUNT(*) FROM research_articles WHERE day = ?1");
+        defer stmt.finalize();
+        try stmt.bindText(1, day);
+        if (!try stmt.step()) return 0;
+        return stmt.columnInt(0);
+    }
+
+    pub fn countJournalsForDay(db: *Db, day: []const u8) DbError!i64 {
+        var stmt = try db.prepare("SELECT COUNT(*) FROM trading_journals WHERE day = ?1");
+        defer stmt.finalize();
+        try stmt.bindText(1, day);
+        if (!try stmt.step()) return 0;
+        return stmt.columnInt(0);
+    }
+
+    pub fn latestArticleMs(db: *Db) DbError!i64 {
+        var stmt = try db.prepare("SELECT COALESCE(MAX(created_at_ms), 0) FROM research_articles");
+        defer stmt.finalize();
+        if (!try stmt.step()) return 0;
+        return stmt.columnInt(0);
+    }
+
+    pub fn latestJournalMs(db: *Db) DbError!i64 {
+        var stmt = try db.prepare("SELECT COALESCE(MAX(created_at_ms), 0) FROM trading_journals");
+        defer stmt.finalize();
+        if (!try stmt.step()) return 0;
+        return stmt.columnInt(0);
+    }
+
+    pub fn countTotalFills(db: *Db) DbError!i64 {
+        var stmt = try db.prepare("SELECT COUNT(*) FROM fills");
+        defer stmt.finalize();
+        if (!try stmt.step()) return 0;
+        return stmt.columnInt(0);
+    }
+
+    pub fn countFillsSince(db: *Db, ts_iso: []const u8) DbError!i64 {
+        var stmt = try db.prepare("SELECT COUNT(*) FROM fills WHERE ts >= ?1");
+        defer stmt.finalize();
+        try stmt.bindText(1, ts_iso);
+        if (!try stmt.step()) return 0;
+        return stmt.columnInt(0);
+    }
+
+    pub fn listArticlesJson(db: *Db, out: []u8, limit: i64) DbError![]const u8 {
+        var stmt = try db.prepare(
+            \\SELECT id, day, instrument, title, category, summary, body,
+            \\       key_points_json, sources_json, COALESCE(prediction_json, 'null'),
+            \\       trigger_kind, quote_price, created_at_ms
+            \\FROM research_articles ORDER BY created_at_ms DESC LIMIT ?1
+        );
+        defer stmt.finalize();
+        try stmt.bindInt(1, limit);
+        if (out.len < 2) return DbError.StepFailed;
+        var w: std.Io.Writer = .fixed(out[0 .. out.len - 1]);
+        w.writeAll("[") catch return DbError.StepFailed;
+        var i: usize = 0;
+        while (try stmt.step()) : (i += 1) {
+            const mark = w.end;
+            const wrote = blk: {
+                if (i > 0) w.writeAll(",") catch break :blk false;
+                w.writeAll("{\"id\":\"") catch break :blk false;
+                writeJsonEscaped(&w, stmt.columnText(0)) catch break :blk false;
+                w.writeAll("\",\"day\":\"") catch break :blk false;
+                writeJsonEscaped(&w, stmt.columnText(1)) catch break :blk false;
+                w.writeAll("\",\"instrument\":\"") catch break :blk false;
+                writeJsonEscaped(&w, stmt.columnText(2)) catch break :blk false;
+                w.writeAll("\",\"title\":\"") catch break :blk false;
+                writeJsonEscaped(&w, stmt.columnText(3)) catch break :blk false;
+                w.writeAll("\",\"category\":\"") catch break :blk false;
+                writeJsonEscaped(&w, stmt.columnText(4)) catch break :blk false;
+                w.writeAll("\",\"summary\":\"") catch break :blk false;
+                writeJsonEscaped(&w, stmt.columnText(5)) catch break :blk false;
+                w.writeAll("\",\"body\":\"") catch break :blk false;
+                writeJsonEscaped(&w, stmt.columnText(6)) catch break :blk false;
+                const kp = stmt.columnText(7);
+                const src = stmt.columnText(8);
+                const pred = stmt.columnText(9);
+                w.print("\",\"key_points\":{s},\"source_ids\":{s},\"prediction\":{s},\"trigger_kind\":\"", .{
+                    if (kp.len > 0) kp else "[]",
+                    if (src.len > 0) src else "[]",
+                    if (pred.len > 0) pred else "null",
+                }) catch break :blk false;
+                writeJsonEscaped(&w, stmt.columnText(10)) catch break :blk false;
+                w.writeAll("\",\"quote_price\":\"") catch break :blk false;
+                writeJsonEscaped(&w, stmt.columnText(11)) catch break :blk false;
+                w.print("\",\"created_at_ms\":{d}}}", .{stmt.columnInt(12)}) catch break :blk false;
+                break :blk true;
+            };
+            if (!wrote) {
+                w.end = mark;
+                break;
+            }
+        }
+        out[w.end] = ']';
+        return out[0 .. w.end + 1];
+    }
+
+    pub fn listJournalsJson(db: *Db, out: []u8, limit: i64) DbError![]const u8 {
+        var stmt = try db.prepare(
+            \\SELECT id, day, instrument, trigger_kind, length_hint, title, mood,
+            \\       topic_tag, body, facts_json, sources_json,
+            \\       COALESCE(prediction_json, 'null'), quote_price, created_at_ms
+            \\FROM trading_journals ORDER BY created_at_ms DESC LIMIT ?1
+        );
+        defer stmt.finalize();
+        try stmt.bindInt(1, limit);
+        if (out.len < 2) return DbError.StepFailed;
+        var w: std.Io.Writer = .fixed(out[0 .. out.len - 1]);
+        w.writeAll("[") catch return DbError.StepFailed;
+        var i: usize = 0;
+        while (try stmt.step()) : (i += 1) {
+            const mark = w.end;
+            const wrote = blk: {
+                if (i > 0) w.writeAll(",") catch break :blk false;
+                w.writeAll("{\"id\":\"") catch break :blk false;
+                writeJsonEscaped(&w, stmt.columnText(0)) catch break :blk false;
+                w.writeAll("\",\"day\":\"") catch break :blk false;
+                writeJsonEscaped(&w, stmt.columnText(1)) catch break :blk false;
+                w.writeAll("\",\"instrument\":\"") catch break :blk false;
+                writeJsonEscaped(&w, stmt.columnText(2)) catch break :blk false;
+                w.writeAll("\",\"trigger_kind\":\"") catch break :blk false;
+                writeJsonEscaped(&w, stmt.columnText(3)) catch break :blk false;
+                w.writeAll("\",\"length_hint\":\"") catch break :blk false;
+                writeJsonEscaped(&w, stmt.columnText(4)) catch break :blk false;
+                w.writeAll("\",\"title\":\"") catch break :blk false;
+                writeJsonEscaped(&w, stmt.columnText(5)) catch break :blk false;
+                w.writeAll("\",\"mood\":\"") catch break :blk false;
+                writeJsonEscaped(&w, stmt.columnText(6)) catch break :blk false;
+                w.writeAll("\",\"topic_tag\":\"") catch break :blk false;
+                writeJsonEscaped(&w, stmt.columnText(7)) catch break :blk false;
+                w.writeAll("\",\"body\":\"") catch break :blk false;
+                writeJsonEscaped(&w, stmt.columnText(8)) catch break :blk false;
+                const facts = stmt.columnText(9);
+                const src = stmt.columnText(10);
+                const pred = stmt.columnText(11);
+                w.print("\",\"fact_ids\":{s},\"source_ids\":{s},\"prediction\":{s},\"quote_price\":\"", .{
+                    if (facts.len > 0) facts else "[]",
+                    if (src.len > 0) src else "[]",
+                    if (pred.len > 0) pred else "null",
+                }) catch break :blk false;
+                writeJsonEscaped(&w, stmt.columnText(12)) catch break :blk false;
+                w.print("\",\"created_at_ms\":{d}}}", .{stmt.columnInt(13)}) catch break :blk false;
+                break :blk true;
+            };
+            if (!wrote) {
+                w.end = mark;
+                break;
+            }
+        }
+        out[w.end] = ']';
+        return out[0 .. w.end + 1];
+    }
+
+    /// Compact summary of recent journal titles and openings (anti-repetition prompt context).
+    pub fn recentJournalOpeningsJson(db: *Db, out: []u8, limit: i64) DbError![]const u8 {
+        var stmt = try db.prepare(
+            \\SELECT day, trigger_kind, topic_tag, title, mood, substr(body, 1, 90)
+            \\FROM trading_journals ORDER BY created_at_ms DESC LIMIT ?1
+        );
+        defer stmt.finalize();
+        try stmt.bindInt(1, limit);
+        if (out.len < 2) return DbError.StepFailed;
+        var w: std.Io.Writer = .fixed(out[0 .. out.len - 1]);
+        w.writeAll("[") catch return DbError.StepFailed;
+        var i: usize = 0;
+        while (try stmt.step()) : (i += 1) {
+            const mark = w.end;
+            const wrote = blk: {
+                if (i > 0) w.writeAll(",") catch break :blk false;
+                w.writeAll("{\"day\":\"") catch break :blk false;
+                writeJsonEscaped(&w, stmt.columnText(0)) catch break :blk false;
+                w.writeAll("\",\"triggerKind\":\"") catch break :blk false;
+                writeJsonEscaped(&w, stmt.columnText(1)) catch break :blk false;
+                w.writeAll("\",\"topicTag\":\"") catch break :blk false;
+                writeJsonEscaped(&w, stmt.columnText(2)) catch break :blk false;
+                w.writeAll("\",\"title\":\"") catch break :blk false;
+                writeJsonEscaped(&w, stmt.columnText(3)) catch break :blk false;
+                w.writeAll("\",\"mood\":\"") catch break :blk false;
+                writeJsonEscaped(&w, stmt.columnText(4)) catch break :blk false;
+                w.writeAll("\",\"opening\":\"") catch break :blk false;
+                writeJsonEscaped(&w, stmt.columnText(5)) catch break :blk false;
+                w.writeAll("\"}") catch break :blk false;
+                break :blk true;
+            };
+            if (!wrote) {
+                w.end = mark;
+                break;
+            }
+        }
+        out[w.end] = ']';
+        return out[0 .. w.end + 1];
+    }
+};
 
 // ---------------------------------------------------------------------------
 

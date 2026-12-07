@@ -1157,6 +1157,7 @@
   <div class="tabs" role="tablist">
     <button class="tab active" data-tab="overview" type="button">概览</button>
     <button class="tab" data-tab="review" type="button">复盘</button>
+    <button class="tab" data-tab="writing" type="button">写作</button>
     <button class="tab" data-tab="decisions" type="button">决策历史</button>
     <button class="tab" data-tab="intel" type="button">情报</button>
     <button class="tab" data-tab="orders" type="button">订单</button>
@@ -1864,6 +1865,34 @@
       <div class="card"><div class="label">Total tokens</div><div class="value" id="tk_total" style="font-size:16px">—</div></div>
     </div>
     <p class="hint" id="st_hint">状态由守护进程实时上报；CPU / 内存 / 网络约每 5 秒采样；出口 IP 约每小时刷新。私有账户若显示 ip_whitelist，请把出口 IP 加入 OKX API 白名单。</p>
+  </div>
+
+  <!-- ========== 写作（私密，不公开） ========== -->
+  <div class="panel" id="panel-writing">
+    <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px;">
+      <div>
+        <h2 style="margin:0 0 4px 0;">投研与交易日志（私密 · 不公开）</h2>
+        <div class="hint" id="wr_status_bar" style="margin:0;">状态加载中…</div>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+        <button class="btn" id="wr_btn_article" type="button">立即写投研</button>
+        <button class="btn" id="wr_btn_journal" type="button">立即写日志</button>
+        <button class="btn" id="wr_btn_refresh" type="button">刷新</button>
+      </div>
+    </div>
+    <div class="hint" id="wr_action_msg" style="margin:0 0 12px 0;"></div>
+
+    <div style="display:flex;gap:8px;margin-bottom:14px;">
+      <button class="btn" id="wr_sub_articles" type="button">每日投研</button>
+      <button class="btn" id="wr_sub_journals" type="button">交易日志</button>
+    </div>
+
+    <div id="wr_articles_box">
+      <div class="hint">暂无投研笔记。点击右上角「立即写投研」或在配置中启用 [writing] 自动生成。</div>
+    </div>
+    <div id="wr_journals_box" style="display:none;">
+      <div class="hint">暂无交易日志。点击右上角「立即写日志」或在配置中启用 [writing] 自动生成。</div>
+    </div>
   </div>
 
   <div class="footer" id="meta"></div>
@@ -4362,7 +4391,121 @@ function showTab(name) {
   if (activeTab === "statistics") {
     setTimeout(onStatsChartsVisible, 0);
   }
+  if (activeTab === "writing") {
+    setTimeout(loadWritingTab, 0);
+  }
 }
+
+let writingSubTab = "articles";
+function setWritingSubTab(sub) {
+  writingSubTab = sub === "journals" ? "journals" : "articles";
+  const ab = $("wr_articles_box");
+  const jb = $("wr_journals_box");
+  if (ab) ab.style.display = writingSubTab === "articles" ? "" : "none";
+  if (jb) jb.style.display = writingSubTab === "journals" ? "" : "none";
+  const ba = $("wr_sub_articles");
+  const bj = $("wr_sub_journals");
+  if (ba) ba.style.opacity = writingSubTab === "articles" ? "1" : "0.6";
+  if (bj) bj.style.opacity = writingSubTab === "journals" ? "1" : "0.6";
+}
+
+function renderWritingArticles(list) {
+  const box = $("wr_articles_box");
+  if (!box) return;
+  if (!Array.isArray(list) || list.length === 0) {
+    box.innerHTML = '<div class="hint">暂无投研笔记。点击右上角「立即写投研」或在配置中启用 [writing] 自动生成。</div>';
+    return;
+  }
+  box.innerHTML = list.map(a => {
+    const kps = Array.isArray(a.key_points) && a.key_points.length
+      ? '<ul style="margin:8px 0 0 18px;padding:0;line-height:1.6;">' + a.key_points.map(k => '<li>' + esc(k) + '</li>').join('') + '</ul>'
+      : '';
+    const pred = a.prediction && a.prediction.claim
+      ? '<div class="hint" style="margin-top:8px;">观点判断（' + esc(a.prediction.stance || '') + ' / ' + esc(String(a.prediction.horizon_hours || '')) + 'h）：' + esc(a.prediction.claim) + '｜失效条件：' + esc(a.prediction.invalid_if || '') + '</div>'
+      : '';
+    const bodyHtml = esc(a.body || '').replace(/\n\n/g, '</p><p style="margin:8px 0;line-height:1.7;">').replace(/\n/g, '<br>');
+    return '<div class="card" style="margin-bottom:12px;text-align:left;">' +
+      '<div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;align-items:baseline;">' +
+        '<div style="font-size:16px;font-weight:600;">' + esc(a.title || '') + '</div>' +
+        '<div class="hint" style="margin:0;">' + esc(a.day || '') + ' · ' + esc(a.category || '') + (a.quote_price ? ' · 现价 ' + esc(a.quote_price) : '') + '</div>' +
+      '</div>' +
+      '<div style="margin:8px 0;opacity:0.9;line-height:1.6;">' + esc(a.summary || '') + '</div>' +
+      kps +
+      '<details style="margin-top:10px;"><summary style="cursor:pointer;opacity:0.85;">展开全文</summary><p style="margin:8px 0;line-height:1.7;">' + bodyHtml + '</p></details>' +
+      pred +
+    '</div>';
+  }).join('');
+}
+
+function renderWritingJournals(list) {
+  const box = $("wr_journals_box");
+  if (!box) return;
+  if (!Array.isArray(list) || list.length === 0) {
+    box.innerHTML = '<div class="hint">暂无交易日志。点击右上角「立即写日志」或在配置中启用 [writing] 自动生成。</div>';
+    return;
+  }
+  box.innerHTML = list.map(j => {
+    const pred = j.prediction && j.prediction.claim
+      ? '<div class="hint" style="margin-top:8px;">观点判断（' + esc(j.prediction.stance || '') + ' / ' + esc(String(j.prediction.horizon_hours || '')) + 'h）：' + esc(j.prediction.claim) + '｜失效条件：' + esc(j.prediction.invalid_if || '') + '</div>'
+      : '';
+    const bodyHtml = esc(j.body || '').replace(/\n\n/g, '</p><p style="margin:8px 0;line-height:1.7;">').replace(/\n/g, '<br>');
+    return '<div class="card" style="margin-bottom:12px;text-align:left;">' +
+      '<div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;align-items:baseline;">' +
+        '<div style="font-size:16px;font-weight:600;">' + esc(j.title || '') + '</div>' +
+        '<div class="hint" style="margin:0;">' + esc(j.day || '') + ' · ' + esc(j.topic_tag || '') + ' · 情绪：' + esc(j.mood || '') + ' · 触发：' + esc(j.trigger_kind || '') + (j.quote_price ? ' · 现价 ' + esc(j.quote_price) : '') + '</div>' +
+      '</div>' +
+      '<p style="margin:10px 0 0 0;line-height:1.7;">' + bodyHtml + '</p>' +
+      pred +
+    '</div>';
+  }).join('');
+}
+
+async function loadWritingTab() {
+  try {
+    const [st, articles, journals] = await Promise.all([
+      jget("/api/v1/writing/status"),
+      jget("/api/v1/writing/articles?limit=30"),
+      jget("/api/v1/writing/journals?limit=30"),
+    ]);
+    const bar = $("wr_status_bar");
+    if (bar && st) {
+      bar.textContent = "日期 " + (st.day || "-") +
+        " · 自动定时：" + (st.auto_enabled ? "开启" : "关闭（仅手动）") +
+        " · 状态：" + (st.running ? "写作中…" : "空闲") +
+        " · 今日投研 " + (st.articles_today || 0) + "/" + (st.daily_article_limit || 0) +
+        " · 今日日志 " + (st.journals_today || 0) + "/" + (st.daily_journal_limit || 0) +
+        (st.last_status ? " · 最近：" + st.last_status : "");
+    }
+    renderWritingArticles(articles);
+    renderWritingJournals(journals);
+  } catch (err) {
+    const bar = $("wr_status_bar");
+    if (bar) bar.textContent = "加载失败：" + (err && err.message ? err.message : String(err));
+  }
+}
+
+async function triggerWritingNow(kind) {
+  const msg = $("wr_action_msg");
+  const btns = [$("wr_btn_article"), $("wr_btn_journal")].filter(Boolean);
+  btns.forEach(b => { b.disabled = true; });
+  if (msg) msg.textContent = "已提交，后台写作线程执行中…";
+  try {
+    await jpost("/api/v1/writing/trigger", { kind: kind });
+    if (msg) msg.textContent = (kind === "article" ? "投研" : "日志") + "任务已排队，完成后请点击刷新查看。";
+    setTimeout(loadWritingTab, 4000);
+  } catch (err) {
+    if (msg) msg.textContent = "触发失败：" + (err && err.message ? err.message : String(err));
+  } finally {
+    setTimeout(() => { btns.forEach(b => { b.disabled = false; }); }, 3000);
+  }
+}
+
+if ($("wr_sub_articles")) $("wr_sub_articles").addEventListener("click", () => setWritingSubTab("articles"));
+if ($("wr_sub_journals")) $("wr_sub_journals").addEventListener("click", () => setWritingSubTab("journals"));
+if ($("wr_btn_article")) $("wr_btn_article").addEventListener("click", () => triggerWritingNow("article"));
+if ($("wr_btn_journal")) $("wr_btn_journal").addEventListener("click", () => triggerWritingNow("journal"));
+if ($("wr_btn_refresh")) $("wr_btn_refresh").addEventListener("click", loadWritingTab);
+setWritingSubTab("articles");
 document.querySelectorAll(".tab").forEach(btn => {
   btn.addEventListener("click", () => showTab(btn.getAttribute("data-tab")));
 });
