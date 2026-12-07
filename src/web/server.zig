@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const state_mod = @import("../core/state.zig");
+const cycle = @import("../risk/cycle.zig");
 const sm = @import("../risk/state_machine.zig");
 const clock = @import("../core/clock.zig");
 const auth = @import("auth.zig");
@@ -43,6 +44,7 @@ pub const RequestInfo = struct {
     authorization: ?[]const u8 = null,
     x_api_token: ?[]const u8 = null,
     cookie: ?[]const u8 = null,
+    origin: ?[]const u8 = null,
     /// Raw Host header (may include port).
     host: ?[]const u8 = null,
     /// X-Forwarded-Proto when behind TLS terminator.
@@ -110,6 +112,8 @@ pub const Context = struct {
     strategy_review_kick: ?*std.atomic.Value(bool) = null,
     strategy_review_running: ?*std.atomic.Value(bool) = null,
     /// Private writing lane controls (authenticated routes only; never public).
+    cycle_inbox: ?*cycle.Inbox = null,
+    cycle_limit: dec.Decimal = dec.Decimal.fromRaw(10_000_000),
     writing_kick_article: ?*std.atomic.Value(bool) = null,
     writing_kick_journal: ?*std.atomic.Value(bool) = null,
     writing_running: ?*std.atomic.Value(bool) = null,
@@ -296,6 +300,7 @@ pub fn handleReq(buf: []u8, req: RequestInfo, ctx: Context) Response {
         if (checkProtectedAuth(ctx, req)) |denied| return denied;
     }
 
+    if (std.mem.startsWith(u8, path, "/api/v1/risk-cycle/")) return cycleRoute(buf, req, ctx, path);
     if (method == .POST and std.mem.eql(u8, path, "/api/v1/review/strategy")) {
         return handleStrategyReviewPost(ctx);
     }
@@ -364,6 +369,73 @@ pub fn handleReq(buf: []u8, req: RequestInfo, ctx: Context) Response {
     if (std.mem.eql(u8, path, "/api/v1/params/versions")) return copyBody(buf, ctx.param_versions_json);
     if (std.mem.eql(u8, path, "/api/v1/params")) return copyBody(buf, ctx.params_json);
     return .{ .status = .not_found, .body = "{\"error\":\"not found\"}" };
+}
+
+/// Unlike diagnostic reads, changing real risk capital is never open in dev
+/// no-auth mode. A cookie requires the exact configured Origin as well.
+fn cycleRoute(buf: []u8, req: RequestInfo, ctx: Context, path: []const u8) Response {
+    if (ctx.auth_cfg.api_token.len == 0) return .{ .status = .forbidden, .body = "{\"error\":\"authentication_required\"}" };
+    const inbox = ctx.cycle_inbox orelse return .{ .status = .service_unavailable, .body = "{\"error\":\"unavailable\"}" };
+    const stale = Response{ .status = .conflict, .body = "{\"error\":\"stale_preview\"}" };
+    const unsafe = Response{ .status = .conflict, .body = "{\"error\":\"unsafe_book\"}" };
+    const bad = Response{ .status = .bad_request, .body = "{\"error\":\"invalid_confirmation\"}" };
+    if (req.method == .GET and std.mem.eql(u8, path, "/api/v1/risk-cycle/preview")) {
+        if (!ctx.ready or !cycle.eligible(ctx.snapshot, req.now_ms)) return unsafe;
+        const q = cycle.Quote.from(ctx.snapshot, req.now_ms);
+        const sig = q.signature(&ctx.auth_cfg.session_secret, ctx.cycle_limit);
+        const keep = dec.Decimal.one.sub(ctx.cycle_limit) catch return unsafe;
+        const body = std.fmt.bufPrint(buf, "{{\"cycle_id\":{d},\"quoted_ms\":{d},\"quote\":\"{s}\",\"old_hwm\":\"{f}\",\"new_hwm\":\"{f}\",\"old_floor\":\"{f}\",\"new_floor\":\"{f}\"}}", .{ q.id, q.at, &sig, q.old, q.base, q.old.mul(keep, .up) catch return unsafe, q.base.mul(keep, .up) catch return unsafe }) catch return bad;
+        return .{ .status = .ok, .body = body };
+    }
+    if (req.method == .POST and std.mem.eql(u8, path, "/api/v1/risk-cycle/confirm")) {
+        const via_token = auth.tokenFromHeaders(req.authorization, req.x_api_token) != null;
+        if (via_token or !std.mem.eql(u8, req.origin orelse "", ctx.auth_cfg.origin)) return .{ .status = .forbidden, .body = "{\"error\":\"origin_mismatch\"}" };
+        if (!ctx.ready or !cycle.eligible(ctx.snapshot, req.now_ms)) return unsafe;
+        if (req.body.len > 512) return bad;
+        const input = std.json.parseFromSlice(struct { confirmation: []const u8, quoted_ms: i64, quote: []const u8 }, std.heap.page_allocator, req.body, .{}) catch return bad;
+        defer input.deinit();
+        if (!std.mem.eql(u8, input.value.confirmation, cycle.phrase)) return bad;
+        const q = cycle.Quote.from(ctx.snapshot, input.value.quoted_ms);
+        const sig = q.signature(&ctx.auth_cfg.session_secret, ctx.cycle_limit);
+        if (!q.valid(ctx.snapshot, req.now_ms) or !auth.constantTimeEql(input.value.quote, &sig)) return stale;
+        const ticket = inbox.enqueue(q, .dashboard_session) orelse return .{ .status = .conflict, .body = "{\"error\":\"busy\"}" };
+        return .{ .status = .accepted, .body = std.fmt.bufPrint(buf, "{{\"ticket\":{d},\"status\":\"pending\"}}", .{ticket}) catch unreachable };
+    }
+    if (req.method == .GET and std.mem.eql(u8, path, "/api/v1/risk-cycle/result")) {
+        const ticket = std.fmt.parseInt(u64, queryParam(req.target, "ticket") orelse "", 10) catch return bad;
+        const o = inbox.result(ticket) orelse return .{ .status = .not_found, .body = "{\"error\":\"unknown_ticket\"}" };
+        return .{ .status = .ok, .body = std.fmt.bufPrint(buf, "{{\"status\":\"{s}\"}}", .{@tagName(o)}) catch unreachable };
+    }
+    if (req.method == .GET and std.mem.eql(u8, path, "/api/v1/risk-cycle/series")) {
+        const id = std.fmt.parseInt(i64, queryParam(req.target, "id") orelse "", 10) catch return bad;
+        if (id <= 0 or id > ctx.snapshot.cycle_id) return .{ .status = .not_found, .body = "{\"error\":\"unknown_cycle\"}" };
+        const failed = Response{ .status = .service_unavailable, .body = "{\"error\":\"ledger_unavailable\"}" };
+        var database = db.Db.openReadOnly(ctx.param_db_path) catch return failed;
+        defer database.close();
+        var w: std.Io.Writer = .fixed(buf);
+        cycle.writeSeries(&w, &database, id) catch return failed;
+        return .{ .status = .ok, .body = w.buffered() };
+    }
+    if (req.method == .GET and std.mem.eql(u8, path, "/api/v1/risk-cycle/ledger")) {
+        const failed = Response{ .status = .service_unavailable, .body = "{\"error\":\"ledger_unavailable\"}" };
+        var database = db.Db.openReadOnly(ctx.param_db_path) catch return failed;
+        defer database.close();
+        const before = std.fmt.parseInt(i64, queryParam(req.target, "before_id") orelse "9223372036854775807", 10) catch return bad;
+        var stmt = database.prepare("SELECT id,previous_id,confirmed_ts,old_hwm,new_hwm,confirmed_via,confirmation FROM strategy_cycles WHERE id<?1 ORDER BY id DESC LIMIT 25") catch return failed;
+        defer stmt.finalize();
+        stmt.bindInt(1, before) catch return bad;
+        var w: std.Io.Writer = .fixed(buf);
+        w.writeByte('[') catch return failed;
+        var first = true;
+        while (stmt.step() catch return failed) {
+            if (!first) w.writeByte(',') catch return failed;
+            first = false;
+            std.json.Stringify.value(.{ .cycle_id = stmt.columnInt(0), .previous_id = stmt.columnInt(1), .confirmed_ts = stmt.columnText(2), .old_hwm = stmt.columnText(3), .new_hwm = stmt.columnText(4), .confirmed_via = stmt.columnText(5), .confirmation = stmt.columnText(6) }, .{}, &w) catch return failed;
+        }
+        w.writeByte(']') catch return failed;
+        return .{ .status = .ok, .body = w.buffered() };
+    }
+    return .{ .status = .method_not_allowed, .body = "{\"error\":\"method_not_allowed\"}" };
 }
 
 /// Enqueue a review request (chat / context / summarize). The core loop
@@ -1016,6 +1088,14 @@ fn renderState(buf: []u8, ctx: Context, now_ms: i64) Response {
         s.write(decStr(&num_buf, snap.bid_price)) catch break :render;
         s.objectField("conservative_equity") catch break :render;
         s.write(decStr(&num_buf, snap.conservative_equity)) catch break :render;
+        s.objectField("strategy_cycle_id") catch break :render;
+        s.write(snap.cycle_id) catch break :render;
+        s.objectField("cycle_started_ms") catch break :render;
+        s.write(snap.cycle_started_ms) catch break :render;
+        s.objectField("lifetime_high_watermark") catch break :render;
+        s.write(decStr(&num_buf, snap.lifetime_hwm)) catch break :render;
+        s.objectField("lifetime_drawdown") catch break :render;
+        s.write(decStr(&num_buf, snap.lifetime_drawdown)) catch break :render;
         s.objectField("high_watermark") catch break :render;
         s.write(decStr(&num_buf, snap.high_watermark)) catch break :render;
         s.objectField("drawdown") catch break :render;
@@ -1931,6 +2011,8 @@ fn handleConnection(io: std.Io, stream: std.Io.net.Stream, ctx_fn: ContextFn, us
     var x_tok_buf: [256]u8 = undefined;
     var cookie_hdr_buf: [1024]u8 = undefined;
     var host_buf: [256]u8 = undefined;
+    var origin_hdr_buf: [512]u8 = undefined;
+    const origin_hdr = copyOptHeader(req.head_buffer, "origin", &origin_hdr_buf);
     var fwd_proto_buf: [32]u8 = undefined;
     var xff_buf: [256]u8 = undefined;
     var peer_ip_buf: [64]u8 = undefined;
@@ -2020,6 +2102,7 @@ fn handleConnection(io: std.Io, stream: std.Io.net.Stream, ctx_fn: ContextFn, us
             .x_api_token = x_api_token,
             .cookie = cookie_hdr,
             .host = host_hdr,
+            .origin = origin_hdr,
             .forwarded_proto = fwd_proto,
             .client_ip = client_ip,
             .body = body_ptr[0..body_len],

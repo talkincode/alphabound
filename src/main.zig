@@ -180,13 +180,14 @@ fn collectAttribution(
     db: *ab.storage.Db,
     equity_repo: *ab.storage.EquityRepo,
     now_ms: i64,
+    evidence_start: i64,
     out: *[2]ab.attribution.Labelled,
 ) usize {
     const windows = [_]struct { label: []const u8, ms: i64 }{
         .{ .label = "7d", .ms = 7 * 86_400_000 },
         .{ .label = "30d", .ms = 30 * 86_400_000 },
     };
-    const from_ms = @max(now_ms - windows[windows.len - 1].ms, decision_evidence_start_ms);
+    const from_ms = @max(now_ms - windows[windows.len - 1].ms, evidence_start);
     var ts_buf: [32]u8 = undefined;
     const since = ab.clock.formatRfc3339Ms(from_ms, &ts_buf) catch return 0;
     var marks: [31 * 24]ab.storage.HourlyMark = undefined;
@@ -204,7 +205,7 @@ fn collectAttribution(
         while (first < pn and points[first].ts_ms < start_ms) : (first += 1) {}
         out[i] = .{
             .label = win.label,
-            .clipped = decision_evidence_start_ms > start_ms,
+            .clipped = evidence_start > start_ms,
             .window = ab.attribution.compute(points[first..pn]),
         };
     }
@@ -730,6 +731,9 @@ pub fn main(init: std.process.Init) !u8 {
         }
     }
 
+    try ab.strategy_cycle.restore(&db, &kv_repo, &engine);
+    var saved_cycle_peak = engine.snapshot().high_watermark;
+
     var maintenance_path_buf: [640]u8 = undefined;
     const maintenance_path = env.get("ALPHABOUND_MAINTENANCE_MARKER") orelse
         (ab.maintenance.pathFromDb(cfg.db_path, &maintenance_path_buf) catch "");
@@ -737,6 +741,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     var web_state = WebState{};
     web_state.initEmpty();
+    web_state.cycle_limit = cfg.max_drawdown;
     web_state.software_version = version_string;
     web_state.index_html = dashboard_html;
     @memcpy(&web_state.config_hash, cfg.hash());
@@ -1298,6 +1303,23 @@ pub fn main(init: std.process.Init) !u8 {
         _ = engine.apply(.{ .clock_tick = .{ .ts_ms = nowMs() } }) catch {};
         web_state.update(engine.snapshot(), true);
         drainThinkFeedback(&think, &agent_sched);
+        // The web thread can only enqueue a short-lived, authenticated quote.
+        // Serialize the durable boundary between decisions and order work.
+        if (web_state.cycle_inbox.take()) |request| {
+            var command_buf: [256]u8 = undefined;
+            const pending_control = if (ab.admin_control.readFile(io, control_path, &command_buf)) |bytes| bytes.len != 0 else |_| true;
+            const busy = pending_control or think.jobs.depth() != 0 or think.isBusy() or (exec_started and
+                (exec.jobs.depth() != 0 or exec.isBusy() or !exec.recovery_complete.load(.acquire)));
+            const outcome: ab.strategy_cycle.Outcome = if (busy) .busy else ab.strategy_cycle.start(&db, &kv_repo, &events_repo, &engine, &cfg, request, nowMs()) catch .storage_error;
+            if (outcome == .applied) {
+                saved_cycle_peak = engine.snapshot().high_watermark;
+                agent_sched.last_drawdown = ab.Decimal.zero;
+                agent_sched.hold_until_ms = 0;
+                agent_sched.consecutive_noops = 0;
+                web_state.update(engine.snapshot(), true);
+            }
+            web_state.cycle_inbox.finish(request.ticket, outcome);
+        }
         // Journal any risk-mode transition from the previous iteration, whatever
         // engine message caused it (single emission point).
         drainModeTransitions(&events_repo, &engine, &cfg);
@@ -1534,6 +1556,22 @@ pub fn main(init: std.process.Init) !u8 {
                     );
                 }
 
+                // Persist every newly observed active-cycle peak before dispatch;
+                // do not let an intraminute restart silently spend the loss twice.
+                if (snap.cycle_id > 1 and !snap.high_watermark.eql(saved_cycle_peak)) {
+                    var tb: [40]u8 = undefined;
+                    const ts = try ab.clock.formatRfc3339Ms(snap.as_of_ms, &tb);
+                    try db.execAll("BEGIN IMMEDIATE");
+                    var committed = false;
+                    defer if (!committed) {
+                        db.execAll("ROLLBACK") catch {};
+                    };
+                    try ab.strategy_cycle.peak(&kv_repo, snap.cycle_id, snap.high_watermark, ts);
+                    if (!persistHwm(&kv_repo, snap.lifetime_hwm, ts)) return 1;
+                    try db.execAll("COMMIT");
+                    committed = true;
+                    saved_cycle_peak = snap.high_watermark;
+                }
                 // 1-minute equity samples (§6.2 retention).
                 const minute = @divFloor(snap.as_of_ms, 60_000);
                 if (minute != last_sample_min) {
@@ -2475,7 +2513,8 @@ fn persistAccountReconcile(
         std.debug.print("[reconcile] checkpoint timestamp formatting failed\n", .{});
         return false;
     };
-    var durable_hwm = engine.snapshot().high_watermark;
+    const checkpoint_snap = engine.snapshot();
+    var durable_hwm = checkpoint_snap.lifetime_hwm;
     var durable_bh = bh.*;
     if (flow) |capital_flow| {
         durable_hwm = ab.risk_equity.adjustHighWatermarkForFlow(
@@ -2530,6 +2569,7 @@ fn persistAccountReconcile(
         std.debug.print("[reconcile] balance checkpoint persistence failed\n", .{});
         return false;
     }
+    ab.strategy_cycle.peak(kv_repo, checkpoint_snap.cycle_id, checkpoint_snap.high_watermark, ts) catch return false;
     if (!persistHwm(kv_repo, durable_hwm, ts)) {
         std.debug.print("[reconcile] HWM checkpoint persistence failed\n", .{});
         return false;
@@ -3524,6 +3564,7 @@ fn runAgentDecision(
     breaker: *ab.circuit_breaker.Breaker,
 ) AgentOutcome {
     const snap = engine.snapshot();
+    const evidence_start = @max(decision_evidence_start_ms, snap.cycle_started_ms);
     // What the model sees; proposals are only executable while this still
     // describes the account (see agent/validity.zig).
     const anchor = ab.validity.anchorOf(snap, nowMs());
@@ -3574,7 +3615,7 @@ fn runAgentDecision(
     // Retrieve long-term memories into the decision envelope (§4.5 / FR-07).
     var scored = ab.memory.retrieve(mem_store, gpa, .{
         .tags = &.{cfg.instrument},
-        .decision_scope = .{ .mode = decisionMode(cfg.mode, exec_real_money), .not_before_ms = decision_evidence_start_ms },
+        .decision_scope = .{ .mode = decisionMode(cfg.mode, exec_real_money), .not_before_ms = evidence_start },
         .now_ms = nowMs(),
         .limit = 8,
     }, ab.memory.substringTagMatch) catch blk: {
@@ -3586,13 +3627,13 @@ fn runAgentDecision(
     var ev_backing: [4096]u8 = undefined;
     var ev_ptrs: [12][]const u8 = undefined;
     const ev_raw_n = events_repo.listCompactForContext(db, &ev_backing, &ev_ptrs) catch 0;
-    const ev_n = filterEvidenceLines(ev_ptrs[0..ev_raw_n], decision_evidence_start_ms, nowMs());
+    const ev_n = filterEvidenceLines(ev_ptrs[0..ev_raw_n], evidence_start, nowMs());
     const recent_events = ev_ptrs[0..ev_n];
 
     var flow_backing: [4096]u8 = undefined;
     var flow_ptrs: [ab.context.MAX_CAPITAL_FLOWS][]const u8 = undefined;
     const flow_raw_n = capital_flows_repo.listForContext(db, &flow_backing, &flow_ptrs) catch 0;
-    const flow_n = filterEvidenceLines(flow_ptrs[0..flow_raw_n], decision_evidence_start_ms, nowMs());
+    const flow_n = filterEvidenceLines(flow_ptrs[0..flow_raw_n], evidence_start, nowMs());
     const capital_flows = flow_ptrs[0..flow_n];
 
     // Self-review: own recent proposals compacted from the audit log,
@@ -3608,7 +3649,7 @@ fn runAgentDecision(
         null;
     var prop_raw_n: usize = 0;
     for (prop_rows[0..prop_loaded_n]) |row| {
-        if (!evidenceTimestampUsable(row.ts, decision_evidence_start_ms, nowMs())) continue;
+        if (!evidenceTimestampUsable(row.ts, evidence_start, nowMs())) continue;
         prop_rows[prop_raw_n] = row;
         prop_raw_n += 1;
     }
@@ -3634,13 +3675,13 @@ fn runAgentDecision(
     var fill_ptrs: [ab.context.MAX_SELF_ITEMS][]const u8 = undefined;
     const mark_px = ab.context.quotePrice(snap).toF64Lossy();
     const fill_raw_n = fills_repo.listCompactForContext(db, &fill_backing, &fill_ptrs, mark_px) catch 0;
-    const fill_n = filterEvidenceLines(fill_ptrs[0..fill_raw_n], decision_evidence_start_ms, nowMs());
+    const fill_n = filterEvidenceLines(fill_ptrs[0..fill_raw_n], evidence_start, nowMs());
     const recent_fills = fill_ptrs[0..fill_n];
 
     // Timing attribution over cohort-local windows: did the weight changes
     // earn more than holding the window's average weight?
     var attr_items: [2]ab.attribution.Labelled = undefined;
-    const attr_n = collectAttribution(db, equity_repo, nowMs(), &attr_items);
+    const attr_n = collectAttribution(db, equity_repo, nowMs(), evidence_start, &attr_items);
     const attribution = attr_items[0..attr_n];
 
     const eq_horizons = [_]struct { label: []const u8, ms: i64 }{
@@ -3658,7 +3699,7 @@ fn runAgentDecision(
         const cutoff = ab.clock.formatRfc3339Ms(nowMs() - h.ms, &cutoff_buf) catch continue;
         if (equity_repo.equityMarkJson(db, h.label, cutoff, &eq_bufs[hi])) |mark| {
             const at = compactJsonTsMs(mark) orelse continue;
-            if (at < decision_evidence_start_ms or at > nowMs()) continue;
+            if (at < evidence_start or at > nowMs()) continue;
             eq_ptrs[eq_n] = mark;
             eq_n += 1;
         } else |_| {}
@@ -3675,7 +3716,7 @@ fn runAgentDecision(
     };
     // Consecutive no-ops are ledger facts, never a lifetime model-memory count.
     var cohort_ts_buf: [32]u8 = undefined;
-    const cohort_ts = ab.clock.formatRfc3339Ms(decision_evidence_start_ms, &cohort_ts_buf) catch return .done;
+    const cohort_ts = ab.clock.formatRfc3339Ms(evidence_start, &cohort_ts_buf) catch return .done;
     review_facts.hold_streak = events_repo.noopStreakSince(db, cohort_ts) catch 0;
     if (newestFillAgeMs(recent_fills, nowMs())) |age| review_facts.ms_since_last_fill = age;
     // The cumulative benchmark may predate this evidence cohort. Keep it in
@@ -4037,6 +4078,7 @@ fn runAgentDecision(
             rp.* = .{};
             var job = ab.exec_lane.AgentJob{
                 .requested_weight = prop.target_btc_weight,
+                .cycle_id = anchor.cycle_id,
                 .decision_ceiling = admission.admitted_weight,
                 .params = dyn,
                 .macro_driven = ab.guardrails.isMacroDriven(prop.thesis),
@@ -4187,8 +4229,8 @@ fn runAgentDecision(
     const executed = executionNoteMeansFill(exec_note);
     const ok_payload = std.fmt.bufPrint(
         &ok_buf,
-        "{{\"decision_policy_epoch\":{d},\"mode\":\"{s}\",\"run_id\":\"{s}\",\"decision_id\":\"{s}\",\"action\":\"{s}\",\"target_btc_weight\":\"{s}\",\"confidence\":\"{s}\",\"snapshot_version\":{d},\"output_digest\":\"{s}\",\"tools\":{d},\"executed\":{},\"exec\":\"{s}\",\"thesis\":{s},\"invalid_if\":{s},\"review_after\":\"{s}\",\"reduce_eval\":{s},\"add_eval\":{s},\"admission\":{{\"verdict\":\"{s}\",\"reason\":\"{s}\",\"admitted_weight\":\"{s}\",\"stress_equity\":\"{s}\",\"floor\":\"{s}\"}},\"proposal_validity\":\"valid\",\"decision_snapshot\":{{\"version\":{d},\"ts_ms\":{d},\"bid\":\"{s}\"}},\"execution_snapshot\":{{\"version\":{d},\"ts_ms\":{d},\"bid\":\"{s}\"}},\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}",
-        .{ ab.memory.CURRENT_POLICY_EPOCH, @tagName(decisionMode(cfg.mode, exec_real_money)), run_id, prop.decision_id, action_txt, weight_s, conf_s, prop.snapshot_version, out_digest, tools_used, executed, exec_note, thesis_json, invalid_json, review_s, reduce_eval_json, add_eval_json, admission_verdict, admission_reason, admitted_s, stress_s, floor_s, anchor.version, anchor.ts_ms, decision_bid_s, exec_version, admit_now, exec_bid_s, usage.prompt_tokens, usage.completion_tokens, usage.total_tokens },
+        "{{\"strategy_cycle_id\":{d},\"decision_policy_epoch\":{d},\"mode\":\"{s}\",\"run_id\":\"{s}\",\"decision_id\":\"{s}\",\"action\":\"{s}\",\"target_btc_weight\":\"{s}\",\"confidence\":\"{s}\",\"snapshot_version\":{d},\"output_digest\":\"{s}\",\"tools\":{d},\"executed\":{},\"exec\":\"{s}\",\"thesis\":{s},\"invalid_if\":{s},\"review_after\":\"{s}\",\"reduce_eval\":{s},\"add_eval\":{s},\"admission\":{{\"verdict\":\"{s}\",\"reason\":\"{s}\",\"admitted_weight\":\"{s}\",\"stress_equity\":\"{s}\",\"floor\":\"{s}\"}},\"proposal_validity\":\"valid\",\"decision_snapshot\":{{\"version\":{d},\"ts_ms\":{d},\"bid\":\"{s}\"}},\"execution_snapshot\":{{\"version\":{d},\"ts_ms\":{d},\"bid\":\"{s}\"}},\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}",
+        .{ anchor.cycle_id, ab.memory.CURRENT_POLICY_EPOCH, @tagName(decisionMode(cfg.mode, exec_real_money)), run_id, prop.decision_id, action_txt, weight_s, conf_s, prop.snapshot_version, out_digest, tools_used, executed, exec_note, thesis_json, invalid_json, review_s, reduce_eval_json, add_eval_json, admission_verdict, admission_reason, admitted_s, stress_s, floor_s, anchor.version, anchor.ts_ms, decision_bid_s, exec_version, admit_now, exec_bid_s, usage.prompt_tokens, usage.completion_tokens, usage.total_tokens },
     ) catch "{\"executed\":false}";
     {
         var dbuf: [160]u8 = undefined;
@@ -5292,9 +5334,9 @@ fn periodicEdge(
 /// Largest `drawdown` recorded inside the window (stored as decimal text).
 fn periodicMaxDrawdown(db: *ab.storage.Db, ts_from: []const u8, ts_to: []const u8) ab.decimal.Decimal {
     var stmt = db.prepare(
-        \\SELECT drawdown FROM equity_samples
+        \\SELECT COALESCE(cycle_drawdown,drawdown) FROM equity_samples
         \\WHERE ts >= ?1 AND ts <= ?2
-        \\ORDER BY CAST(drawdown AS REAL) DESC LIMIT 1
+        \\ORDER BY CAST(COALESCE(cycle_drawdown,drawdown) AS REAL) DESC LIMIT 1
     ) catch return ab.decimal.Decimal.zero;
     defer stmt.finalize();
     stmt.bindText(1, ts_from) catch return ab.decimal.Decimal.zero;
@@ -5478,12 +5520,16 @@ fn runPeriodicReview(
 
     var from_buf: [32]u8 = undefined;
     var to_buf: [32]u8 = undefined;
-    const effective_from_ms = @max(now_ms - window_ms, decision_evidence_start_ms);
+    const cycle_snap = engine.snapshot();
+    const evidence_since = @max(decision_evidence_start_ms, cycle_snap.cycle_started_ms);
+    const report_from = now_ms - window_ms; // full accounting window; model evidence is clipped separately
+    const effective_from_ms = @max(report_from, evidence_since);
     const ts_from = ab.clock.formatRfc3339Ms(effective_from_ms, &from_buf) catch return;
     const ts_to = ab.clock.formatRfc3339Ms(now_ms, &to_buf) catch return;
 
     var facts = collectPeriodicFacts(db, periodic_repo, capital_flows_repo, mem_store, engine, cfg, cycle, ts_from, ts_to, now_ms - effective_from_ms, min_size, min_notional);
-    facts.evidence_cohort_start_ms = decision_evidence_start_ms;
+    facts.strategy_cycle_id = cycle_snap.cycle_id;
+    facts.evidence_cohort_start_ms = evidence_since;
     facts.window_clipped = effective_from_ms > now_ms - window_ms;
     // Do not label a partial new-policy window a complete benchmark comparison.
     if (facts.window_clipped) facts.has_benchmark = false;
@@ -5494,6 +5540,13 @@ fn runPeriodicReview(
         return;
     };
     const facts_json = fw.buffered();
+    var segments_writer = std.Io.Writer.Allocating.init(gpa);
+    defer segments_writer.deinit();
+    var rf_buf: [40]u8 = undefined;
+    const report_ts_from = ab.clock.formatRfc3339Ms(report_from, &rf_buf) catch return;
+    // All numbered segments belong in the persisted report, but the model
+    // receives only the current cycle facts, never an old cycle risk budget.
+    const segments_json = if (ab.strategy_cycle.writeWindow(&segments_writer.writer, db, capital_flows_repo, report_ts_from, ts_to)) segments_writer.written() else |_| "null";
 
     var review_id_buf: [96]u8 = undefined;
     const review_id = std.fmt.bufPrint(&review_id_buf, "pr_{s}_{d}", .{ cycle.text(), now_ms }) catch return;
@@ -5539,7 +5592,7 @@ fn runPeriodicReview(
                 .review_id = review_id,
                 .cycle = cycle,
                 .ts = ts_to,
-                .window_from = ts_from,
+                .window_from = report_ts_from,
                 .window_to = ts_to,
                 .status = "degraded",
                 .trigger = trigger,
@@ -5548,6 +5601,8 @@ fn runPeriodicReview(
                 .ops_applied = 0,
                 .model = "",
                 .facts_json = facts_json,
+                .cycle_id = cycle_snap.cycle_id,
+                .segments = segments_json,
                 .doc = null,
             });
         };
@@ -5650,7 +5705,7 @@ fn runPeriodicReview(
         .review_id = review_id,
         .cycle = cycle,
         .ts = ts_to,
-        .window_from = ts_from,
+        .window_from = report_ts_from,
         .window_to = ts_to,
         .status = status,
         .trigger = trigger,
@@ -5659,6 +5714,8 @@ fn runPeriodicReview(
         .ops_applied = ops_applied,
         .model = model_name,
         .facts_json = facts_json,
+        .cycle_id = cycle_snap.cycle_id,
+        .segments = segments_json,
         .doc = if (doc_opt) |*d| d else null,
     });
 }
@@ -5742,6 +5799,8 @@ const PeriodicReportInput = struct {
     ops_applied: usize,
     model: []const u8,
     facts_json: []const u8,
+    cycle_id: i64,
+    segments: []const u8,
     doc: ?*const ab.periodic_review.Document,
 };
 
@@ -5754,8 +5813,9 @@ fn persistPeriodicReport(
     st: *RuntimeStatus,
     in: PeriodicReportInput,
 ) void {
-    var report_buf: [12288]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&report_buf);
+    const report_buf = std.heap.page_allocator.alloc(u8, 12288 + in.segments.len) catch return;
+    defer std.heap.page_allocator.free(report_buf);
+    var w: std.Io.Writer = .fixed(report_buf);
     var id_esc: [128]u8 = undefined;
     var sum_esc: [1400]u8 = undefined;
     const summary_trimmed = if (in.summary.len > 1200) in.summary[0..1200] else in.summary;
@@ -5775,6 +5835,7 @@ fn persistPeriodicReport(
             in.facts_json,
         },
     ) catch return;
+    w.print(",\"strategy_cycle_id\":{d},\"strategy_cycles\":{s}", .{ in.cycle_id, in.segments }) catch return;
     if (in.doc) |doc| {
         writePeriodicList(&w, ",\"findings\":", doc.findings);
         writePeriodicList(&w, ",\"lessons\":", doc.lessons);
@@ -6454,12 +6515,17 @@ fn writeEquitySample(
             std.debug.print("[journal] equity sample rollback failed: {t}\n", .{err});
         };
     };
+    var ch: [64]u8 = undefined;
+    var cd: [64]u8 = undefined;
     repo.append(.{
         .ts = ts,
         .interval = "1m",
+        .strategy_cycle_id = snap.cycle_id,
+        .cycle_hwm = decFmt(&ch, snap.high_watermark),
+        .cycle_drawdown = decFmt(&cd, snap.drawdown),
         .equity = decFmt(&e_buf, snap.conservative_equity),
-        .hwm = decFmt(&h_buf, snap.high_watermark),
-        .drawdown = decFmt(&d_buf, snap.drawdown),
+        .hwm = decFmt(&h_buf, snap.lifetime_hwm),
+        .drawdown = decFmt(&d_buf, snap.lifetime_drawdown),
         .cash = decFmt(&c_buf, snap.cash_usdt),
         .btc_value = decFmt(&b_buf, btc_value),
         // 0006 marks: keep price and quantity separable so 复盘 can tell a market
@@ -6473,7 +6539,8 @@ fn writeEquitySample(
         std.debug.print("[journal] equity sample failed: {t}\n", .{err});
         return false;
     };
-    if (!persistHwm(kv_repo, snap.high_watermark, ts)) {
+    ab.strategy_cycle.peak(kv_repo, snap.cycle_id, snap.high_watermark, ts) catch return false;
+    if (!persistHwm(kv_repo, snap.lifetime_hwm, ts)) {
         std.debug.print("[journal] HWM checkpoint failed\n", .{});
         return false;
     }

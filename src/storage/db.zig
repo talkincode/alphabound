@@ -36,6 +36,7 @@ const migration_0012: [:0]const u8 = @embedFile("migration_0012");
 const migration_0013: [:0]const u8 = @embedFile("migration_0013");
 const migration_0015: [:0]const u8 = @embedFile("migration_0015");
 const migration_0014: [:0]const u8 = @embedFile("migration_0014");
+const migration_0017: [:0]const u8 = @embedFile("migration_0017");
 const migration_0016: [:0]const u8 = @embedFile("migration_0016");
 const intel = @import("../intel/protocol.zig");
 
@@ -57,6 +58,7 @@ const migrations = [_][:0]const u8{
     migration_0014,
     migration_0015,
     migration_0016,
+    migration_0017,
 };
 
 /// Expected user_version for a fully migrated database (restore drills).
@@ -1065,6 +1067,9 @@ pub const EquitySampleRow = struct {
     capital_flow: []const u8 = "",
     /// Sum of quote flow × actual flow timestamp (ms), for exact Dietz weights.
     capital_flow_moment: []const u8 = "",
+    strategy_cycle_id: i64 = 1,
+    cycle_hwm: ?[]const u8 = null,
+    cycle_drawdown: ?[]const u8 = null,
 };
 
 /// One 1m equity sample decoded for 复盘 analytics. See `listPointsAsc` for why
@@ -1240,8 +1245,8 @@ pub const EquityRepo = struct {
     pub fn init(db: *Db) DbError!EquityRepo {
         return .{ .insert = try db.prepare(
             \\INSERT OR REPLACE INTO equity_samples
-            \\  (ts, interval, equity, hwm, drawdown, cash, btc_value, bid_price, btc_qty, bh_equity, capital_flow, capital_flow_moment)
-            \\VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+            \\  (ts, interval, equity, hwm, drawdown, cash, btc_value, bid_price, btc_qty, bh_equity, capital_flow, capital_flow_moment, strategy_cycle_id, cycle_hwm, cycle_drawdown)
+            \\VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
         ) };
     }
 
@@ -1263,6 +1268,9 @@ pub const EquityRepo = struct {
         try self.insert.bindText(10, row.bh_equity);
         try self.insert.bindText(11, row.capital_flow);
         try self.insert.bindText(12, row.capital_flow_moment);
+        try self.insert.bindInt(13, row.strategy_cycle_id);
+        try self.insert.bindText(14, row.cycle_hwm orelse row.hwm);
+        try self.insert.bindText(15, row.cycle_drawdown orelse row.drawdown);
         _ = try self.insert.stepCritical();
     }
 
@@ -1284,7 +1292,7 @@ pub const EquityRepo = struct {
     pub fn listRecentJson(self: *EquityRepo, db: *Db, out: []u8, limit: i64) DbError![]const u8 {
         _ = self;
         var stmt = try db.prepare(
-            \\SELECT ts, interval, equity, hwm, drawdown, cash, btc_value, bid_price, capital_flow
+            \\SELECT ts, interval, equity, hwm, drawdown, cash, btc_value, bid_price, capital_flow, strategy_cycle_id, COALESCE(cycle_hwm,hwm), COALESCE(cycle_drawdown,drawdown)
             \\FROM equity_samples ORDER BY ts DESC LIMIT ?1
         );
         defer stmt.finalize();
@@ -1295,7 +1303,7 @@ pub const EquityRepo = struct {
         while (try stmt.step()) : (i += 1) {
             if (i > 0) w.writeAll(",") catch return DbError.StepFailed;
             w.print(
-                "{{\"ts\":\"{s}\",\"interval\":\"{s}\",\"equity\":\"{s}\",\"hwm\":\"{s}\",\"drawdown\":\"{s}\",\"cash\":\"{s}\",\"btc_value\":\"{s}\",\"bid_price\":\"{s}\",\"capital_flow\":\"{s}\"}}",
+                "{{\"ts\":\"{s}\",\"interval\":\"{s}\",\"equity\":\"{s}\",\"hwm\":\"{s}\",\"drawdown\":\"{s}\",\"cash\":\"{s}\",\"btc_value\":\"{s}\",\"bid_price\":\"{s}\",\"capital_flow\":\"{s}\",\"cycle_id\":{d},\"cycle_hwm\":\"{s}\",\"cycle_drawdown\":\"{s}\"}}",
                 .{
                     stmt.columnText(0),
                     stmt.columnText(1),
@@ -1306,6 +1314,9 @@ pub const EquityRepo = struct {
                     stmt.columnText(6),
                     stmt.columnText(7),
                     stmt.columnText(8),
+                    stmt.columnInt(9),
+                    stmt.columnText(10),
+                    stmt.columnText(11),
                 },
             ) catch return DbError.StepFailed;
         }
@@ -2487,7 +2498,7 @@ fn writePortfolioWindow(db: *Db, w: *std.Io.Writer, since: []const u8) StatsWrit
 
 fn writePortfolioDaily(db: *Db, w: *std.Io.Writer, since: []const u8) StatsWriteError!void {
     var stmt = try db.prepare(
-        \\SELECT d.day, e.ts, e.equity, e.cash, e.btc_value, e.drawdown, e.bh_equity
+        \\SELECT d.day, e.ts, e.equity, e.cash, e.btc_value, e.drawdown, e.bh_equity, e.strategy_cycle_id
         \\FROM (
         \\  SELECT substr(ts, 1, 10) AS day, MAX(ts) AS ts
         \\  FROM equity_samples
@@ -2532,6 +2543,7 @@ fn writePortfolioDaily(db: *Db, w: *std.Io.Writer, since: []const u8) StatsWrite
         try writeOptQuotedDec(w, parseDec(stmt.columnText(5)));
         try w.writeAll(",\"bh_equity\":");
         try writeOptQuotedDec(w, parseDec(stmt.columnText(6)));
+        try w.print(",\"cycle_id\":{d}", .{stmt.columnInt(7)});
         try w.writeAll(",\"day_return\":");
         try writeOptQuotedDec(w, day_return);
         try w.print(",\"capital_flow_count\":{d},\"net_capital_flow\":\"{f}\"", .{
@@ -3483,7 +3495,7 @@ pub const CapitalFlowsRepo = struct {
     }
 };
 
-fn summarizeCapitalFlows(
+pub fn summarizeCapitalFlows(
     db: *Db,
     ts_from: []const u8,
     ts_to: []const u8,
@@ -4883,7 +4895,7 @@ test "dashboard equity buffer holds the full 240-sample window" {
         });
     }
 
-    var json_buf: [64 * 1024]u8 = undefined;
+    var json_buf: [@import("../web/cache.zig").EQUITY_JSON_BUFFER_BYTES]u8 = undefined;
     const json = try repo.listRecentJson(&db, &json_buf, 240);
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json, .{});
     defer parsed.deinit();

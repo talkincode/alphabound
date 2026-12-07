@@ -64,6 +64,7 @@ pub const Intent = enum {
 };
 
 pub const AgentPolicy = struct {
+    cycle_id: i64 = 1,
     version_id: i64,
     stress: @import("../risk/admission.zig").StressParams,
 };
@@ -522,6 +523,7 @@ pub fn tryDemoExecute(
             // APPROVE string. Never exceed the caller's already-clamped ceiling.
             const ceiling = Decimal.min(requested, admitted_weight);
             const adm = if (opts.agent_policy) |policy| blk: {
+                if (snap.cycle_id != policy.cycle_id) return if (any_fill) "partial_stale_cycle" else "stale_cycle";
                 const active = db.queryInt("SELECT id FROM param_versions WHERE status = 'active'") catch null;
                 if (active == null or active.? != policy.version_id) return if (any_fill) "partial_params_changed" else "params_changed";
                 break :blk gate.shadowAdmitWith(snap, snap.version, ceiling, cfg, policy.stress, nowMs());
@@ -669,6 +671,7 @@ fn persistIntent(ctx: *const Ctx, ref: OrderRef, proof: LegProof) storage.DbErro
         .decision_id = ref.decision_id,
         .clOrdId = ref.cl_id,
         .snapshot_version = proof.snapshot.version,
+        .strategy_cycle_id = proof.snapshot.cycle_id,
         .intent = @tagName(proof.intent),
         .decimal_scale = 8,
         .admitted_weight_raw = proof.weight.raw,
@@ -793,7 +796,7 @@ fn placeLeg(
     };
     ctx.setLedger(true);
     const latest = ctx.engine.snapshot();
-    if (ctx.aborted() or latest.risk_mode == .halted or
+    if (ctx.aborted() or latest.cycle_id != proof.snapshot.cycle_id or latest.risk_mode == .halted or
         (proof.intent != .emergency_exit and latest.risk_mode == .flattening) or
         (po.side == .buy and (!latest.accounting_ok or latest.risk_mode != .normal)))
     {

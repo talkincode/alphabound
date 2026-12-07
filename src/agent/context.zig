@@ -188,7 +188,7 @@ pub fn render(buf: []u8, input: Input) ContextError![]const u8 {
 fn writeContext(w: *std.Io.Writer, input: Input) !void {
     const s = input.snapshot;
     try w.writeAll("{\"current_state\":{");
-    try w.print("\"snapshot_version\":{d},\"as_of_ms\":{d},", .{ s.version, s.as_of_ms });
+    try w.print("\"snapshot_version\":{d},\"as_of_ms\":{d},\"strategy_cycle_id\":{d},\"cycle_started_ms\":{d},", .{ s.version, s.as_of_ms, s.cycle_id, s.cycle_started_ms });
     try w.print("\"instrument\":\"{s}\",", .{input.instrument});
     try w.print("\"cash_usdt\":\"{f}\",\"btc_total\":\"{f}\",\"btc_available\":\"{f}\",", .{ s.cash_usdt, s.btc_total, s.btc_available });
     try w.print("\"bid_price\":\"{f}\",\"mark_price\":\"{f}\",", .{ s.bid_price, s.mark_price });

@@ -86,6 +86,7 @@ pub const Reply = struct {
 pub const AgentJob = struct {
     decision_id: FixedText(64) = .{},
     requested_weight: Decimal,
+    cycle_id: i64 = 1,
     /// A later snapshot may shrink the admitted target, never expand it.
     decision_ceiling: Decimal,
     params: params_store.Snapshot,
@@ -240,11 +241,14 @@ pub const ExecLane = struct {
     fn run(self: *ExecLane) void {
         defer self.stopped.store(true, .release);
         while (!self.stop.load(.acquire)) {
+            // Publish busy before dequeue: cycle handoff must never observe both
+            // an empty queue and an idle lane between pop and execution.
+            self.busy.store(true, .release);
             const job = self.jobs.pop() orelse {
+                self.busy.store(false, .release);
                 self.deps.io.sleep(.{ .nanoseconds = @as(i96, self.deps.idle_poll_ms) * 1_000_000 }, .awake) catch return;
                 continue;
             };
-            self.busy.store(true, .release);
             self.handle(job);
             self.busy.store(false, .release);
             _ = self.jobs_done.fetchAdd(1, .acq_rel);
@@ -321,6 +325,10 @@ pub const ExecLane = struct {
         // Authoritative balances right before the decision is admitted.
         operator.refreshBeforeAdmission(e.gpa, e.okx, e.cfg, e.engine, e.refresher, false);
         const snap = e.engine.snapshot();
+        if (snap.cycle_id != job.cycle_id) {
+            reply.note.set("stale_cycle");
+            return;
+        }
         const now = nowMs();
         const stress = params.stressOf(e.cfg, job.params.params);
         const target = Decimal.min(job.decision_ceiling, job.params.params.applyPositionCap(job.requested_weight));
@@ -355,7 +363,7 @@ pub const ExecLane = struct {
             e.instrument,
             snap,
             .{ .type = job.order_type, .urgency = job.urgency, .max_wait_ms = job.max_wait_ms },
-            .{ .agent_policy = .{ .version_id = job.params.version_id, .stress = stress }, .abort = &self.agent_blocked },
+            .{ .agent_policy = .{ .version_id = job.params.version_id, .stress = stress, .cycle_id = job.cycle_id }, .abort = &self.agent_blocked },
         );
         reply.note.set(note);
         self.dirty.store(true, .release);

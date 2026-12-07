@@ -137,6 +137,7 @@ pub const Facts = struct {
     window_from: []const u8 = "",
     window_to: []const u8 = "",
     window_hours: i64 = 0,
+    strategy_cycle_id: i64 = 1,
     evidence_cohort_start_ms: i64 = 0,
     window_clipped: bool = false,
     mode: []const u8 = "shadow",
@@ -206,7 +207,7 @@ pub const Facts = struct {
                 self.cash_covers_min_buy, self.risk_mode,
             },
         );
-        try w.print("\"evidence_cohort_start_ms\":{d},\"window_clipped\":{},", .{ self.evidence_cohort_start_ms, self.window_clipped });
+        try w.print("\"strategy_cycle_id\":{d},\"evidence_cohort_start_ms\":{d},\"window_clipped\":{},", .{ self.strategy_cycle_id, self.evidence_cohort_start_ms, self.window_clipped });
         if (self.has_benchmark) {
             try w.print(
                 "\"benchmark\":{{\"buy_and_hold_return\":\"{f}\",\"alpha\":\"{f}\"}},",

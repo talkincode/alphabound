@@ -421,6 +421,73 @@ def scenario_safety_latches_survive_restart(binpath, workdir):
             process.stop()
 
 
+def scenario_strategy_cycle(binpath, workdir):
+    """Authenticated typed confirmation, durable receipt, weekly segmentation. Synthetic venue only."""
+    import http.cookiejar
+    from urllib.error import HTTPError
+    ctl("reset")
+    ctl("set", usdt="1000", btc="0", llm_action="HOLD", llm_delay_s=0)
+    token = "synthetic-cycle-operator"
+    origin = "http://localhost:%d" % WEB_PORT
+    class CycleDaemon(Daemon):
+        def env(self):
+            return {**super().env(), "ALPHABOUND_API_TOKEN": token, "ALPHABOUND_WEBAUTHN_ORIGIN": origin}
+    dm = CycleDaemon(binpath, workdir, "cycle")
+    with open(dm.cfg) as f:
+        text = f.read().replace("enabled = true", "enabled = false").replace("long_interval_ms = 0", "long_interval_ms = 604800000")
+    with open(dm.cfg,"w") as f:
+        f.write(text)
+    browser = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+    def request(path, data=None, headers=None, session=True):
+        req = urllib.request.Request(origin+path, data=None if data is None else json.dumps(data).encode(),
+                                     headers={"Content-Type":"application/json", "Origin":origin, **(headers or {})})
+        try:
+            with (browser.open(req,timeout=4) if session else urllib.request.urlopen(req,timeout=4)) as r:
+                return r.status, json.load(r)
+        except HTTPError as e:
+            return e.code, json.loads(e.read())
+    def login():
+        return request("/api/v1/auth/login", {"token":token})[0] == 200
+    def state():
+        return request("/api/v1/state")[1]
+    base="/api/v1/risk-cycle/"
+    try:
+        dm.start("before");wait_for(login,20,"synthetic dashboard login");wait_for(lambda:state().get("risk_mode")=="NORMAL",20,"ready")
+        dm.stop()
+        with sqlite3.connect(dm.db) as con:
+            con.execute("UPDATE runtime_kv SET value='1050' WHERE key='risk_high_watermark'")
+        dm.start("legacy")
+        wait_for(lambda:state().get("risk_mode")=="NORMAL",20,"restore legacy peak")
+        dm.control("pause");wait_for(lambda:request("/api/v1/system")[1].get("paused") is True,10,"operator pause")
+        code,q=request(base+"preview"); assert code==200 and q['old_hwm']=='1050' and q['new_hwm']=='1000',q
+        assert state()['strategy_cycle_id']==1 and request(base+"ledger")[1]==[]
+        body={"quote":q['quote'],"quoted_ms":q['quoted_ms'],"confirmation":"确认"}
+        assert request(base+"confirm",body,session=False)[0]==401
+        assert request(base+"confirm",body,{"Origin":"https://invalid.example"})[0]==403
+        assert request(base+"confirm",body,{"X-API-Token":token},session=False)[0]==403
+        for phrase in ("", "yes", "确认 ", "确认执行"):
+            assert request(base+"confirm",{**body,"confirmation":phrase})[0]==400
+        assert request(base+"confirm",{**body,"quoted_ms":q['quoted_ms']-100000})[0]==409
+        assert request(base+"confirm",{**body,"quote":"bad"})[0]==409
+        assert request(base+"ledger")[1]==[]
+        code,a=request(base+"confirm",body);assert code==202,a
+        wait_for(lambda:request(base+"result?ticket=%d"%a['ticket'])[1].get('status')=='applied',10,'durable cycle receipt')
+        assert request(base+"confirm",body)[0]==409
+        st=state(); assert st['strategy_cycle_id']==2 and st['high_watermark']=='1000' and st['lifetime_high_watermark']=='1050' and st['drawdown']=='0',st
+        ledger=request(base+"ledger")[1];assert len(ledger)==1 and ledger[0]['confirmation']=='确认' and ledger[0]['old_hwm']=='1050' and ledger[0]['new_hwm']=='1000' and ledger[0]['confirmed_ts']
+        assert request('/api/v1/system')[1]['paused'] and vstate()['post_order_calls']==0
+        dm.stop();dm.start("after");wait_for(lambda:state().get("risk_mode")=="NORMAL",20,"restart")
+        assert state()['strategy_cycle_id']==2 and state()['high_watermark']=='1000' and request('/api/v1/system')[1]['paused']
+        assert request(base+"series?id=2")[1]['points'][0]['cycle_hwm']=='1000'
+        code,_=request('/api/v1/review/periodic',{'cycle':'long'});assert code==202,code
+        rows=wait_for(lambda:request('/api/v1/review/periodic')[1],20,'weekly report')
+        report=rows[0]['report']; assert report['strategy_cycle_id']==2 and [r['cycle_id'] for r in report['strategy_cycles']]==[1,2],report
+        assert len(dm.events('STRATEGY_CYCLE_STARTED'))==1 and vstate()['post_order_calls']==0
+        evidence('cycle','only the typed, current, logged-in confirmation changed the cycle; receipt, pause, separate weekly rows and restart verified')
+    finally:
+        dm.stop()
+
+
 def scenario_deploy_handoff(binpath, workdir):
     """The installer's read-only probes never change the operator choice."""
     ctl("reset")
@@ -492,6 +559,7 @@ SCENARIOS = {
     "accounting_quarantine": scenario_accounting_quarantine,
     "safety_restart": scenario_safety_latches_survive_restart,
     "deploy_handoff": scenario_deploy_handoff,
+    "strategy_cycle": scenario_strategy_cycle,
     "slow_http": scenario_slow_http_client,
     "foreign_order_exit": scenario_foreign_order_exit,
     "slow_model": scenario_slow_model_risk_and_flatten,

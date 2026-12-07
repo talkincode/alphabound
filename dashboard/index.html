@@ -1094,6 +1094,10 @@
     *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; scroll-behavior: auto !important; }
   }
   #alert_panel .ap-note { color: var(--dim); font-size: 10px; margin-top: 8px; line-height: 1.5; }
+  .cycle-strip {display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:8px 0 14px;padding:12px 14px;border:1px solid var(--border);border-radius:8px;background:var(--panel)}
+  .cycle-strip strong {margin-right:12px}.cycle-strip small,.cycle-dialog p,.cycle-ledger summary{color:var(--dim)}
+  .cycle-act,.cycle-dialog input,.cycle-select {font:inherit;color:var(--text);background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:7px 12px}.cycle-act{cursor:pointer}.cycle-act:focus-visible,.cycle-dialog input:focus-visible,.cycle-select:focus-visible{outline:2px solid var(--line);outline-offset:2px}.cycle-act:disabled{opacity:.45;cursor:not-allowed}
+  .cycle-dialog{margin:auto;padding:22px;max-width:min(440px,94vw);width:100%;border-radius:12px;border:1px solid var(--border);background:var(--panel);color:var(--text)}.cycle-dialog::backdrop{background:#0009}.cycle-dialog h2{color:var(--text);font-size:18px;margin:0 0 12px}.cycle-dialog dl{margin:12px 0}.cycle-dialog dl>div{display:flex;justify-content:space-between;gap:8px;padding:6px 0;border-bottom:1px solid var(--border)}.cycle-dialog input{width:100%;margin:6px 0 12px}.cycle-dialog footer{display:flex;gap:10px;justify-content:flex-end;margin-top:8px}.cycle-ledger{margin:10px 0}.cycle-ledger summary{cursor:pointer}.cycle-scroll{overflow:auto}.cycle-scroll table{min-width:440px}
 </style>
 </head>
 <body>
@@ -1170,6 +1174,14 @@
     <div class="token-strip" id="ov_tokens">Token：加载中…</div>
 
     <h2 style="margin-top:4px">账户与仓位</h2>
+    <section class="cycle-strip" aria-label="策略周期"><div><strong id="cycle_number">策略周期 —</strong><small>仅在你确认后换期；清仓不会重置。</small></div><button class="cycle-act" id="cycle_begin" type="button">开始新周期…</button></section>
+    <p id="cycle_notice" class="hint" role="status" aria-live="polite"></p>
+    <dialog id="cycle_dialog" class="cycle-dialog" aria-labelledby="cycle_title"><h2 id="cycle_title">确认开始新周期</h2>
+      <p>新周期以当前保守净值为高水位。旧周期的亏损仍留在账本；此操作不会下单或解除暂停。</p>
+      <dl><div><dt>策略周期</dt><dd id="cycle_change">—</dd></div><div><dt>高水位（USDT）</dt><dd id="cycle_peaks">—</dd></div><div><dt>回撤硬线（USDT）</dt><dd id="cycle_floors">—</dd></div></dl>
+      <label for="cycle_phrase">请手动输入「确认」</label><input id="cycle_phrase" type="text" autocomplete="off" placeholder="确认" maxlength="8" disabled>
+      <p id="cycle_feedback" role="status" aria-live="polite"></p><footer><button type="button" class="cycle-act" id="cycle_cancel">取消</button><button type="button" class="cycle-act" id="cycle_commit" disabled>确认并记入账本</button></footer>
+    </dialog>
     <div class="book-grid" id="book_strip">
       <div class="card">
         <div class="label">风险模式</div>
@@ -1182,12 +1194,12 @@
         <div class="subv"><span>自基准收益</span><b id="ret_vs_base">—</b></div>
       </div>
       <div class="card">
-        <div class="label">历史高水位</div>
+        <div class="label">周期高水位 · USDT</div>
         <div class="value sm" id="hwm">—</div>
-        <div class="subv"><span>自高水位</span><b id="ret_vs_hwm">—</b></div>
+        <div class="subv"><span>自周期高点</span><b id="ret_vs_hwm">—</b></div>
       </div>
       <div class="card">
-        <div class="label">回撤（上限 10%）</div>
+        <div class="label">本周期回撤</div>
         <div class="value" id="dd">—</div>
         <div class="ddbar"><div id="ddfill" style="width:0%"></div></div>
       </div>
@@ -1213,6 +1225,8 @@
       </div>
     </div>
 
+    <div class="hint" id="lifetime_risk"></div>
+    <details class="cycle-ledger" id="cycle_history"><summary>换期确认账本</summary><div class="cycle-scroll" id="cycle_receipts"></div></details>
     <h2>同起点对照（非第二套仓）</h2>
     <p class="hint">同一基准本金起步；大额转入/转出会自动重标定。主看<strong>收益差 %</strong>。</p>
     <div class="bench-grid">
@@ -1255,6 +1269,7 @@
         <div class="tv-attr">Charts by <a href="https://www.tradingview.com" target="_blank" rel="noopener noreferrer">TradingView</a> · Lightweight Charts · 分时=1m 收盘线</div>
       </div>
       <div class="chart-wrap">
+        <label>净值曲线 · <select class="cycle-select" id="cycle_series_id" aria-label="选择曲线所属策略周期"></select></label>
         <div class="chart-meta" id="equity_meta"><span>保守净值 / 高水位</span><span class="muted">加载中…</span></div>
         <div class="chart-host sm" id="chart_equity" role="img" aria-label="Equity and high-watermark chart"></div>
         <div class="tv-attr">净值样本来自本机 SQLite · 不构成投资建议</div>
@@ -2131,6 +2146,65 @@ function bufToB64(buf) {
   return btoa(s);
 }
 
+const cycleBase = "/api/v1/risk-cycle/";
+let activeCycle = 0, cycleStartMs = 0, cycleQuote = null, cycleSubmitting = false, cycleDialogGen = 0;
+let lastCurveLoad = 0, curveGeneration = 0, curveBusy = false, latestMarks = [];
+const cycleExplain = code => ({busy:"正在决策或执行订单，请稍后重新预览。",stale_preview:"预览已过期或净值已变。请关闭后重新预览。",unsafe_book:"账户、行情或订单状态尚未满足换期条件。",invalid_confirmation:"必须完整输入「确认」。",storage_error:"账本未能提交，未换期。",origin_mismatch:"请通过已登录的 Dashboard 操作。",authentication_required:"请先配置并登录 Dashboard。"}[code] || code);
+function cycleReportTable(rep) {
+  const rows = rep.strategy_cycles;
+  if (!Array.isArray(rows)) return rep.strategy_cycle_id ? '<p class="warn">分周期统计暂不可用。</p>' : '<p class="hint">历史报告 · 第 1 周期（原始口径）</p>';
+  return '<h4>按策略周期统计</h4>' + (rows.length ? '<div class="cycle-scroll"><table><thead><tr><th>第几个周期</th><th>期内净值（起 → 终）</th><th>窗口收益</th><th>最大回撤</th></tr></thead><tbody>' + rows.map(r =>
+    '<tr><td>第 ' + esc(String(r.cycle_id)) + ' 周期</td><td>' + fmtMoney(r.equity_start) + ' → ' + fmtMoney(r.equity_end) + '</td><td>' + prPct(r.return) + '</td><td>' + prPctAbs(r.max_drawdown) + '</td></tr>').join('') + '</tbody></table></div><p class="hint">按本报告窗口内的分钟样本与换期净值分段；收益剔除外部资金流。</p>' : '<p class="hint">本窗口暂无可核对的周期净值。</p>');
+}
+async function loadCycleLedger(before) {
+  const host = $("cycle_receipts"); if (!before) host.replaceChildren();
+  try {
+    const rows = await jget(cycleBase + "ledger" + (before ? "?before_id=" + before : ""));
+    if (!before && !rows.length) { host.textContent = "尚无换期确认记录。"; return; }
+    const table = document.createElement("table");table.innerHTML = '<thead><tr><th>确认时间</th><th>周期</th><th>旧 → 新高水位（USDT）</th><th>操作员确认</th></tr></thead><tbody></tbody>';
+    for (const r of rows) {const tr=table.tBodies[0].insertRow();for (const val of [new Date(r.confirmed_ts).toLocaleString(),r.previous_id+" → "+r.cycle_id,r.old_hwm+" → "+r.new_hwm,"已登录账户 · "+r.confirmation]) tr.insertCell().textContent=val;}
+    host.append(table);
+    if (rows.length===25) {const more=document.createElement("button");more.type="button";more.textContent="查看更早记录";more.onclick=()=>{more.remove();loadCycleLedger(rows[rows.length-1].cycle_id);};host.append(more);}
+  } catch(e) {host.append(document.createTextNode("换期账本暂不可读："+e.message));}
+}
+async function loadCycleCurve(force) {
+  const select=$("cycle_series_id"),id=Number(select.value); if (!id || (!force && (curveBusy || Date.now()-lastCurveLoad<60000))) return;
+  const generation=++curveGeneration; curveBusy=true;lastCurveLoad=Date.now();
+  if(force)updateEquityChart([],{});
+  try {const series=await jget(cycleBase+"series?id="+id); if(generation!==curveGeneration || Number(select.value)!==id)return;
+    updateEquityChart(series.points.slice().reverse(),series);
+  } catch(e) {if(generation===curveGeneration){updateEquityChart(latestMarks.filter(r=>(r.cycle_id||1)===id),{cycle_id:id});$("equity_meta").append(document.createTextNode(" · 完整周期统计暂不可用"));}}
+  finally {if(generation===curveGeneration)curveBusy=false;}
+}
+function updateCyclePanel(s, equity) {
+  const id=s.strategy_cycle_id||1;latestMarks=Array.isArray(equity)?equity:[];
+  $("cycle_number").textContent="第 "+id+" 策略周期";
+  $("lifetime_risk").textContent="全历史（仅复盘） · 高水位 "+fmtMoney(s.lifetime_high_watermark)+" USDT · 自历史高点回撤 "+prPctAbs(s.lifetime_drawdown);
+  if(id!==activeCycle){activeCycle=id;cycleStartMs=s.cycle_started_ms||0;const select=$("cycle_series_id");select.replaceChildren();for(let n=id;n>=1;n--)select.add(new Option("第 "+n+" 周期",String(n)));loadCycleCurve(true);if($("cycle_history").open)loadCycleLedger();}
+  else loadCycleCurve(false);
+}
+$("cycle_series_id").addEventListener("change",()=>loadCycleCurve(true));
+$("cycle_history").addEventListener("toggle",()=>{if($("cycle_history").open)loadCycleLedger();});
+$("cycle_begin").addEventListener("click",async()=>{
+  const d=$("cycle_dialog"),g=++cycleDialogGen;cycleQuote=null;$("cycle_phrase").value="";$("cycle_commit").disabled=true;$("cycle_phrase").disabled=true;$("cycle_feedback").textContent="正在核对账户与基线…";for(const k of ["cycle_change","cycle_peaks","cycle_floors"])$(k).textContent="—";d.showModal();
+  try {const q=await jget(cycleBase+"preview");if(!d.open||g!==cycleDialogGen)return;cycleQuote=q;$("cycle_change").textContent=q.cycle_id+" → "+(q.cycle_id+1);$("cycle_peaks").textContent=q.old_hwm+" → "+q.new_hwm;$("cycle_floors").textContent=q.old_floor+" → "+q.new_floor;$("cycle_feedback").textContent="预览有效 90 秒；账户变化后必须重新确认。";$("cycle_phrase").disabled=false;$("cycle_phrase").focus();}
+  catch(e){if(g===cycleDialogGen)$("cycle_feedback").textContent=cycleExplain(e.message);}
+});
+$("cycle_phrase").addEventListener("input",()=>{$("cycle_commit").disabled=cycleSubmitting||!cycleQuote||$("cycle_phrase").value!=="确认";});
+$("cycle_cancel").addEventListener("click",()=>$("cycle_dialog").close());
+$("cycle_dialog").addEventListener("cancel",e=>{if(cycleSubmitting)e.preventDefault();});
+$("cycle_dialog").addEventListener("close",()=>{cycleDialogGen++;cycleQuote=null;$("cycle_phrase").value="";});
+$("cycle_commit").addEventListener("click",async()=>{
+  const q=cycleQuote,confirmation=$("cycle_phrase").value;if(!q||confirmation!=="确认"||cycleSubmitting)return;
+  cycleSubmitting=true;cycleQuote=null;$("cycle_commit").disabled=true;$("cycle_cancel").disabled=true;$("cycle_phrase").disabled=true;$("cycle_feedback").textContent="正在等待账本回执…";
+  try {const a=await jpost(cycleBase+"confirm",{quoted_ms:q.quoted_ms,quote:q.quote,confirmation});let status="pending";
+    for(let i=0;i<20&&status==="pending";i++){await new Promise(r=>setTimeout(r,250));status=(await jget(cycleBase+"result?ticket="+a.ticket)).status;}
+    if(status!=="applied")throw new Error(status==="pending"?"尚未收到回执，请先查看换期账本，不要重复提交。":cycleExplain(status));
+    $("cycle_notice").textContent="已确认并记账：进入第 "+(q.cycle_id+1)+" 周期。";$("cycle_dialog").close();
+  } catch(e){$("cycle_feedback").textContent=cycleExplain(e.message)+" 可关闭后核对账本。";}
+  finally{cycleSubmitting=false;$("cycle_cancel").disabled=false;}
+});
+
 async function jget(path) {
   const r = await fetch(path, { cache: "no-store", credentials: "same-origin" });
   if (r.status === 401) {
@@ -2542,6 +2616,7 @@ function updateStatsBookChart(equityDays, tradeDays) {
   const eq = [];
   const bh = [];
   for (const row of equityDays || []) {
+    if ((row.cycle_id || 1) !== (activeCycle || 1)) continue;
     const t = utcDayTime(row && row.day);
     const v = parseFloat(row && row.equity);
     if (!t || !Number.isFinite(v)) continue;
@@ -2551,6 +2626,7 @@ function updateStatsBookChart(equityDays, tradeDays) {
   }
   const bars = [];
   for (const row of tradeDays || []) {
+    if(cycleStartMs && row.day < new Date(cycleStartMs).toISOString().slice(0,10))continue;
     const t = utcDayTime(row && row.day);
     const v = parseFloat(row && row.turnover);
     if (!t || !Number.isFinite(v) || v <= 0) continue;
@@ -2590,7 +2666,7 @@ function updateStatsBookChart(equityDays, tradeDays) {
   const lastEq = eq.length ? eq[eq.length - 1].value : null;
   const lastBar = bars.length ? bars[bars.length - 1].value : null;
   meta.innerHTML =
-    "<span>右轴 <b>净值</b>" + (bh.length ? " / 虚线买入持有" : "") +
+    "<span>第 " + (activeCycle||1) + " 周期 · 右轴 <b>净值</b>" + (bh.length ? " / 虚线买入持有" : "") +
     " · 左轴 <b>成交名义额</b></span>" +
     "<span>" +
     (lastEq != null ? "最新净值 <b>" + fmtMoney(lastEq) + "</b>" : "无净值点") +
@@ -2708,16 +2784,17 @@ function fundingMetaHtml(payload) {
   return " · 资金费 <span class=\"" + cls + "\">" + sign + pct.toFixed(4) + "%</span>";
 }
 
-function updateEquityChart(equity) {
+function updateEquityChart(equity, cycleStats) {
   const meta = $("equity_meta");
   if (!lwAvailable()) {
-    meta.innerHTML = "<span>保守净值 / 高水位</span><span class=\"warn\">图表库未加载</span>";
+    meta.textContent = cycleStats.cycle_id ? `第 ${cycleStats.cycle_id} 周期 · 收益 ${prPct(cycleStats.return)} · 最大回撤 ${prPctAbs(cycleStats.max_drawdown)}（图表库未加载）` : '加载周期数据…';
     return;
   }
   if (!ensureEquityChart()) return;
 
   if (!Array.isArray(equity) || equity.length < 1) {
-    meta.innerHTML = "<span>保守净值 / 高水位</span><span class=\"muted\">暂无净值样本</span>";
+    equitySeries.setData([]); hwmSeries.setData([]); lastEquitySig = "";
+    meta.textContent = "该周期暂无净值样本";
     return;
   }
 
@@ -2729,7 +2806,7 @@ function updateEquityChart(equity) {
     const e = chrono[i];
     const t = toUnixSec(e.ts);
     const ev = parseFloat(e.equity);
-    const hv = parseFloat(e.hwm);
+    const hv = parseFloat(e.cycle_hwm ?? e.hwm);
     if (t == null || isNaN(ev)) continue;
     eq.push({ time: t, value: ev });
     if (!isNaN(hv)) hw.push({ time: t, value: hv });
@@ -2760,15 +2837,8 @@ function updateEquityChart(equity) {
 
   const lastEq = eqD[eqD.length - 1].value;
   const lastHw = hwD.length ? hwD[hwD.length - 1].value : lastEq;
-  const firstEq = eqD[0].value;
-  const chg = firstEq ? ((lastEq - firstEq) / firstEq) * 100 : 0;
-  const dd = lastHw > 0 ? Math.max(0, (lastHw - lastEq) / lastHw) * 100 : 0;
-  meta.innerHTML =
-    "<span>样本 <b>" + eqD.length + "</b></span>" +
-    "<span>净值 <b>" + lastEq.toFixed(4) + "</b> · HWM <b>" + lastHw.toFixed(4) + "</b>" +
-    " · 段内 <span class=\"" + (chg >= 0 ? "pos" : "neg") + "\">" +
-    (chg >= 0 ? "+" : "") + chg.toFixed(2) + "%</span>" +
-    " · 相对 HWM 回撤 <span" + ddStyle(dd / 100) + ">" + dd.toFixed(2) + "%</span></span>";
+  meta.innerHTML = "<span>第 " + esc(String(cycleStats.cycle_id)) + " 周期 · 净值 <b>" + fmtMoney(lastEq) + "</b> / 高水位 " + fmtMoney(lastHw) + "</span>" +
+    "<span>周期收益 <b>" + prPct(cycleStats.return) + "</b> · 最大回撤 " + prPctAbs(cycleStats.max_drawdown) + "</span>";
 }
 
 const FNG_ZONES = [
@@ -4315,7 +4385,7 @@ function prCardHtml(r) {
     "<span>提案 <b>" + (dec.proposals ?? 0) + "</b>（HOLD " + (dec.hold ?? 0) + " · 调仓 " + (dec.rebalance ?? 0) + "）</span>" +
     "<span>准入 <b>" + (adm.approved ?? 0) + "</b> 通过 / " + (adm.reduced ?? 0) + " 缩量 / " + (adm.rejected ?? 0) + " 拒绝</span>" +
     "<span>执行 <b>" + (exe.executed ?? 0) + "</b> · 成交 " + (exe.fills ?? 0) + "</span>" +
-    "<span>净值 <b>" + prPct(pf.return) + "</b> · 最大回撤 <span" + ddStyle(pf.max_drawdown) + ">" + prPctAbs(pf.max_drawdown) + "</span></span>" +
+    "<span>第 " + esc(String(rep.strategy_cycle_id || 1)) + " 周期窗口收益 <b>" + prPct(pf.return) + "</b> · 最大回撤 <span" + ddStyle(pf.max_drawdown) + ">" + prPctAbs(pf.max_drawdown) + "</span></span>" +
     "<span>仓位 <b>" + prPctAbs(pf.btc_weight) + "</b> · " + esc(pf.risk_mode || "—") + "</span>" +
     (bm ? "<span>基准 " + prPct(bm.buy_and_hold_return) + " · 超额 <b>" + prPct(bm.alpha) + "</b></span>"
         : '<span class="muted">基准：窗口内无标记</span>') +
@@ -4336,7 +4406,7 @@ function prCardHtml(r) {
     "</summary>" +
     '<div class="pr-body">' +
     "<h4>摘要</h4><div>" + esc(r.summary || "—") + "</div>" +
-    facts +
+    facts + cycleReportTable(rep) +
     prList("发现", rep.findings) +
     prList("经验", rep.lessons) +
     prList("风险", rep.risks) +
@@ -5326,7 +5396,7 @@ async function poll() {
     $("sh_alpha").className = alphaClass(shadow.alpha, "sm");
 
     updateCandleChart(candles || {});
-    updateEquityChart(equity);
+    updateCyclePanel(s, equity);
     try { updateFngChart(sentiment && typeof sentiment === "object" ? sentiment : {}); } catch (err) { console.error("fng chart", err); }
     if (activeTab === "overview") onOverviewChartsVisible();
     cachedDecisions = decisions;
