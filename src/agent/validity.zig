@@ -28,6 +28,7 @@ pub const Anchor = struct {
     equity: Decimal,
     risk_mode: sm.RiskMode,
     flow_epoch: u32,
+    cycle_id: i64,
 };
 
 pub fn anchorOf(snap: state.PortfolioState, ts_ms: i64) Anchor {
@@ -40,6 +41,7 @@ pub fn anchorOf(snap: state.PortfolioState, ts_ms: i64) Anchor {
         .equity = snap.conservative_equity,
         .risk_mode = snap.risk_mode,
         .flow_epoch = snap.flow_epoch,
+        .cycle_id = snap.cycle_id,
     };
 }
 
@@ -57,6 +59,7 @@ pub const Staleness = enum {
     book_changed,
     risk_mode_changed,
     capital_flow,
+    strategy_cycle,
     unresolved_orders,
     unusable_anchor,
 
@@ -80,6 +83,7 @@ pub fn check(anchor: Anchor, now: state.PortfolioState, now_ms: i64, limits: Lim
     if (!anchor.bid.gt(Decimal.zero) or !anchor.equity.gt(Decimal.zero)) return .{ .stale = .unusable_anchor };
     if (now_ms - anchor.ts_ms > limits.max_age_ms) return .{ .stale = .too_old };
     if (now.risk_mode != anchor.risk_mode) return .{ .stale = .risk_mode_changed };
+    if (now.cycle_id != anchor.cycle_id) return .{ .stale = .strategy_cycle };
     if (now.flow_epoch != anchor.flow_epoch) return .{ .stale = .capital_flow };
     if (now.unresolved_orders) return .{ .stale = .unresolved_orders };
     if (!now.bid_price.gt(Decimal.zero)) return .{ .stale = .price_drift };
@@ -181,6 +185,9 @@ test "risk mode change, capital flow and unresolved orders void the proposal" {
     var mode = snap;
     mode.risk_mode = .exit_only;
     try testing.expect(check(anchor, mode, 2_000, test_limits).stale == .risk_mode_changed);
+    var next_cycle = snap;
+    next_cycle.cycle_id += 1;
+    try testing.expect(check(anchor, next_cycle, 2_000, test_limits).stale == .strategy_cycle);
     var flow = snap;
     flow.flow_epoch = 1;
     try testing.expect(check(anchor, flow, 2_000, test_limits).stale == .capital_flow);

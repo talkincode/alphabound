@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const state_mod = @import("../core/state.zig");
+const cycle = @import("../risk/cycle.zig");
 const sm = @import("../risk/state_machine.zig");
 const clock = @import("../core/clock.zig");
 const auth = @import("auth.zig");
@@ -43,6 +44,7 @@ pub const RequestInfo = struct {
     authorization: ?[]const u8 = null,
     x_api_token: ?[]const u8 = null,
     cookie: ?[]const u8 = null,
+    origin: ?[]const u8 = null,
     /// Raw Host header (may include port).
     host: ?[]const u8 = null,
     /// X-Forwarded-Proto when behind TLS terminator.
@@ -110,6 +112,8 @@ pub const Context = struct {
     strategy_review_kick: ?*std.atomic.Value(bool) = null,
     strategy_review_running: ?*std.atomic.Value(bool) = null,
     /// Private writing lane controls (authenticated routes only; never public).
+    cycle_inbox: ?*cycle.Inbox = null,
+    cycle_limit: dec.Decimal = dec.Decimal.fromRaw(10_000_000),
     writing_kick_article: ?*std.atomic.Value(bool) = null,
     writing_kick_journal: ?*std.atomic.Value(bool) = null,
     writing_running: ?*std.atomic.Value(bool) = null,
@@ -118,8 +122,10 @@ pub const Context = struct {
     writing_daily_journal_limit: u32 = 6,
     /// Intel ingest mailbox; null = ingest unavailable.
     intel_inbox: ?*intel_inbox.Inbox = null,
-    /// HMAC key for alphabound.intel.v1; empty = ingest disabled.
+    /// HMAC key for alphabound.intel.v1 collector kinds; empty = collector ingest disabled.
     intel_hmac: []const u8 = "",
+    /// Separate HMAC key for kind=operator_hint; empty = operator hint ingest disabled.
+    operator_hint_hmac: []const u8 = "",
     /// AB 因子复盘 analytics blob (experimental, research-only).
     analytics_json: []const u8 = "{}",
     /// Recent typed LLM failures (llm_errors), pre-rendered by the core loop.
@@ -296,6 +302,7 @@ pub fn handleReq(buf: []u8, req: RequestInfo, ctx: Context) Response {
         if (checkProtectedAuth(ctx, req)) |denied| return denied;
     }
 
+    if (std.mem.startsWith(u8, path, "/api/v1/risk-cycle/")) return cycleRoute(buf, req, ctx, path);
     if (method == .POST and std.mem.eql(u8, path, "/api/v1/review/strategy")) {
         return handleStrategyReviewPost(ctx);
     }
@@ -366,6 +373,73 @@ pub fn handleReq(buf: []u8, req: RequestInfo, ctx: Context) Response {
     return .{ .status = .not_found, .body = "{\"error\":\"not found\"}" };
 }
 
+/// Unlike diagnostic reads, changing real risk capital is never open in dev
+/// no-auth mode. A cookie requires the exact configured Origin as well.
+fn cycleRoute(buf: []u8, req: RequestInfo, ctx: Context, path: []const u8) Response {
+    if (ctx.auth_cfg.api_token.len == 0) return .{ .status = .forbidden, .body = "{\"error\":\"authentication_required\"}" };
+    const inbox = ctx.cycle_inbox orelse return .{ .status = .service_unavailable, .body = "{\"error\":\"unavailable\"}" };
+    const stale = Response{ .status = .conflict, .body = "{\"error\":\"stale_preview\"}" };
+    const unsafe = Response{ .status = .conflict, .body = "{\"error\":\"unsafe_book\"}" };
+    const bad = Response{ .status = .bad_request, .body = "{\"error\":\"invalid_confirmation\"}" };
+    if (req.method == .GET and std.mem.eql(u8, path, "/api/v1/risk-cycle/preview")) {
+        if (!ctx.ready or !cycle.eligible(ctx.snapshot, req.now_ms)) return unsafe;
+        const q = cycle.Quote.from(ctx.snapshot, req.now_ms);
+        const sig = q.signature(&ctx.auth_cfg.session_secret, ctx.cycle_limit);
+        const keep = dec.Decimal.one.sub(ctx.cycle_limit) catch return unsafe;
+        const body = std.fmt.bufPrint(buf, "{{\"cycle_id\":{d},\"quoted_ms\":{d},\"quote\":\"{s}\",\"old_hwm\":\"{f}\",\"new_hwm\":\"{f}\",\"old_floor\":\"{f}\",\"new_floor\":\"{f}\"}}", .{ q.id, q.at, &sig, q.old, q.base, q.old.mul(keep, .up) catch return unsafe, q.base.mul(keep, .up) catch return unsafe }) catch return bad;
+        return .{ .status = .ok, .body = body };
+    }
+    if (req.method == .POST and std.mem.eql(u8, path, "/api/v1/risk-cycle/confirm")) {
+        const via_token = auth.tokenFromHeaders(req.authorization, req.x_api_token) != null;
+        if (via_token or !std.mem.eql(u8, req.origin orelse "", ctx.auth_cfg.origin)) return .{ .status = .forbidden, .body = "{\"error\":\"origin_mismatch\"}" };
+        if (!ctx.ready or !cycle.eligible(ctx.snapshot, req.now_ms)) return unsafe;
+        if (req.body.len > 512) return bad;
+        const input = std.json.parseFromSlice(struct { confirmation: []const u8, quoted_ms: i64, quote: []const u8 }, std.heap.page_allocator, req.body, .{}) catch return bad;
+        defer input.deinit();
+        if (!std.mem.eql(u8, input.value.confirmation, cycle.phrase)) return bad;
+        const q = cycle.Quote.from(ctx.snapshot, input.value.quoted_ms);
+        const sig = q.signature(&ctx.auth_cfg.session_secret, ctx.cycle_limit);
+        if (!q.valid(ctx.snapshot, req.now_ms) or !auth.constantTimeEql(input.value.quote, &sig)) return stale;
+        const ticket = inbox.enqueue(q, .dashboard_session) orelse return .{ .status = .conflict, .body = "{\"error\":\"busy\"}" };
+        return .{ .status = .accepted, .body = std.fmt.bufPrint(buf, "{{\"ticket\":{d},\"status\":\"pending\"}}", .{ticket}) catch unreachable };
+    }
+    if (req.method == .GET and std.mem.eql(u8, path, "/api/v1/risk-cycle/result")) {
+        const ticket = std.fmt.parseInt(u64, queryParam(req.target, "ticket") orelse "", 10) catch return bad;
+        const o = inbox.result(ticket) orelse return .{ .status = .not_found, .body = "{\"error\":\"unknown_ticket\"}" };
+        return .{ .status = .ok, .body = std.fmt.bufPrint(buf, "{{\"status\":\"{s}\"}}", .{@tagName(o)}) catch unreachable };
+    }
+    if (req.method == .GET and std.mem.eql(u8, path, "/api/v1/risk-cycle/series")) {
+        const id = std.fmt.parseInt(i64, queryParam(req.target, "id") orelse "", 10) catch return bad;
+        if (id <= 0 or id > ctx.snapshot.cycle_id) return .{ .status = .not_found, .body = "{\"error\":\"unknown_cycle\"}" };
+        const failed = Response{ .status = .service_unavailable, .body = "{\"error\":\"ledger_unavailable\"}" };
+        var database = db.Db.openReadOnly(ctx.param_db_path) catch return failed;
+        defer database.close();
+        var w: std.Io.Writer = .fixed(buf);
+        cycle.writeSeries(&w, &database, id) catch return failed;
+        return .{ .status = .ok, .body = w.buffered() };
+    }
+    if (req.method == .GET and std.mem.eql(u8, path, "/api/v1/risk-cycle/ledger")) {
+        const failed = Response{ .status = .service_unavailable, .body = "{\"error\":\"ledger_unavailable\"}" };
+        var database = db.Db.openReadOnly(ctx.param_db_path) catch return failed;
+        defer database.close();
+        const before = std.fmt.parseInt(i64, queryParam(req.target, "before_id") orelse "9223372036854775807", 10) catch return bad;
+        var stmt = database.prepare("SELECT id,previous_id,confirmed_ts,old_hwm,new_hwm,confirmed_via,confirmation FROM strategy_cycles WHERE id<?1 ORDER BY id DESC LIMIT 25") catch return failed;
+        defer stmt.finalize();
+        stmt.bindInt(1, before) catch return bad;
+        var w: std.Io.Writer = .fixed(buf);
+        w.writeByte('[') catch return failed;
+        var first = true;
+        while (stmt.step() catch return failed) {
+            if (!first) w.writeByte(',') catch return failed;
+            first = false;
+            std.json.Stringify.value(.{ .cycle_id = stmt.columnInt(0), .previous_id = stmt.columnInt(1), .confirmed_ts = stmt.columnText(2), .old_hwm = stmt.columnText(3), .new_hwm = stmt.columnText(4), .confirmed_via = stmt.columnText(5), .confirmation = stmt.columnText(6) }, .{}, &w) catch return failed;
+        }
+        w.writeByte(']') catch return failed;
+        return .{ .status = .ok, .body = w.buffered() };
+    }
+    return .{ .status = .method_not_allowed, .body = "{\"error\":\"method_not_allowed\"}" };
+}
+
 /// Enqueue a review request (chat / context / summarize). The core loop
 /// processes it and publishes results via the pre-rendered review blobs.
 fn handleReviewPost(req: RequestInfo, path: []const u8, ctx: Context) Response {
@@ -413,7 +487,11 @@ fn handleReviewPost(req: RequestInfo, path: []const u8, ctx: Context) Response {
 }
 
 fn handleIntelPost(buf: []u8, req: RequestInfo, ctx: Context) Response {
-    if (ctx.intel_hmac.len < intel.min_hmac_key) {
+    const keys = intel.Keys{
+        .collector = ctx.intel_hmac,
+        .operator_hint = ctx.operator_hint_hmac,
+    };
+    if (!keys.anyConfigured()) {
         return .{ .status = .service_unavailable, .body = "{\"error\":\"signing_unconfigured\"}" };
     }
     const inbox = ctx.intel_inbox orelse {
@@ -421,7 +499,7 @@ fn handleIntelPost(buf: []u8, req: RequestInfo, ctx: Context) Response {
     };
     const now = if (req.now_ms == 0) clock.SystemClock.clock().wallMs() else req.now_ms;
     var item = intel.Item{};
-    intel.parse(std.heap.page_allocator, ctx.intel_hmac, now, req.body, &item) catch |err| {
+    intel.parseWithKeys(std.heap.page_allocator, keys, now, req.body, &item) catch |err| {
         const reason = intel.errorReason(err);
         const body = std.fmt.bufPrint(buf, "{{\"error\":\"invalid_intel\",\"reason\":\"{s}\"}}", .{reason}) catch
             return .{ .status = .bad_request, .body = "{\"error\":\"invalid_intel\"}" };
@@ -1016,6 +1094,14 @@ fn renderState(buf: []u8, ctx: Context, now_ms: i64) Response {
         s.write(decStr(&num_buf, snap.bid_price)) catch break :render;
         s.objectField("conservative_equity") catch break :render;
         s.write(decStr(&num_buf, snap.conservative_equity)) catch break :render;
+        s.objectField("strategy_cycle_id") catch break :render;
+        s.write(snap.cycle_id) catch break :render;
+        s.objectField("cycle_started_ms") catch break :render;
+        s.write(snap.cycle_started_ms) catch break :render;
+        s.objectField("lifetime_high_watermark") catch break :render;
+        s.write(decStr(&num_buf, snap.lifetime_hwm)) catch break :render;
+        s.objectField("lifetime_drawdown") catch break :render;
+        s.write(decStr(&num_buf, snap.lifetime_drawdown)) catch break :render;
         s.objectField("high_watermark") catch break :render;
         s.write(decStr(&num_buf, snap.high_watermark)) catch break :render;
         s.objectField("drawdown") catch break :render;
@@ -1931,6 +2017,8 @@ fn handleConnection(io: std.Io, stream: std.Io.net.Stream, ctx_fn: ContextFn, us
     var x_tok_buf: [256]u8 = undefined;
     var cookie_hdr_buf: [1024]u8 = undefined;
     var host_buf: [256]u8 = undefined;
+    var origin_hdr_buf: [512]u8 = undefined;
+    const origin_hdr = copyOptHeader(req.head_buffer, "origin", &origin_hdr_buf);
     var fwd_proto_buf: [32]u8 = undefined;
     var xff_buf: [256]u8 = undefined;
     var peer_ip_buf: [64]u8 = undefined;
@@ -2020,6 +2108,7 @@ fn handleConnection(io: std.Io, stream: std.Io.net.Stream, ctx_fn: ContextFn, us
             .x_api_token = x_api_token,
             .cookie = cookie_hdr,
             .host = host_hdr,
+            .origin = origin_hdr,
             .forwarded_proto = fwd_proto,
             .client_ip = client_ip,
             .body = body_ptr[0..body_len],
@@ -2622,6 +2711,107 @@ test "intel POST validates hmac and enqueues" {
         .body = env,
         .now_ms = now,
     }, ctx).status);
+}
+
+test "intel POST enforces separate operator_hint HMAC key" {
+    var buf: [2048]u8 = undefined;
+    var inbox: intel_inbox.Inbox = .{};
+    var ctx = testCtx();
+    ctx.intel_inbox = &inbox;
+    ctx.intel_hmac = intel.test_hmac_key;
+    const now: i64 = 1_700_000_000_000;
+
+    var hint = intel.Item{
+        .kind = .operator_hint,
+        .conf_milles = 700,
+        .as_of_ms = now - 5_000,
+        .expires_ms = now - 5_000 + 24 * 3_600_000,
+    };
+    const id = "intel_op_web_01";
+    @memcpy(hint.id_buf[0..id.len], id);
+    hint.id_len = id.len;
+    const src = "operator.mcp";
+    @memcpy(hint.source_buf[0..src.len], src);
+    hint.source_len = src.len;
+    const inst = "BTC-USDT";
+    @memcpy(hint.instrument_buf[0..inst.len], inst);
+    hint.instrument_len = inst.len;
+    const hl = "Desk prefers waiting for 4H close";
+    @memcpy(hint.headline_buf[0..hl.len], hl);
+    hint.headline_len = hl.len;
+    const body_s = "Reference only note for the agent.";
+    @memcpy(hint.body_buf[0..body_s.len], body_s);
+    hint.body_len = body_s.len;
+    const nonce = "0123456789abcdef0123456789abcdef";
+    @memcpy(hint.nonce_buf[0..nonce.len], nonce);
+    hint.nonce_len = nonce.len;
+    const claims = "[{\"text\":\"Wait for close\",\"polarity\":\"neutral\"}]";
+    @memcpy(hint.claims_json_buf[0..claims.len], claims);
+    hint.claims_json_len = claims.len;
+    @memcpy(hint.tags_json_buf[0..2], "[]");
+    hint.tags_json_len = 2;
+    @memcpy(hint.refs_json_buf[0..2], "[]");
+    hint.refs_json_len = 2;
+    intel.computeDedup(&hint);
+    try intel.signItem(intel.test_operator_hint_hmac_key, &hint);
+
+    var env_buf: [2048]u8 = undefined;
+    const env = std.fmt.bufPrint(&env_buf, "{{\"schema\":\"{s}\",\"id\":\"{s}\",\"source_id\":\"{s}\",\"kind\":\"operator_hint\",\"instrument\":\"BTC-USDT\",\"headline\":\"{s}\",\"body\":\"{s}\",\"claims\":{s},\"confidence\":0.700,\"as_of_ms\":{d},\"expires_ms\":{d},\"nonce\":\"{s}\",\"signature\":\"{s}\"}}", .{
+        intel.schema_id,
+        hint.id(),
+        hint.sourceId(),
+        hint.headline(),
+        hint.body(),
+        hint.claimsJson(),
+        hint.as_of_ms,
+        hint.expires_ms,
+        hint.nonce(),
+        hint.signature(),
+    }) catch unreachable;
+
+    // Without operator_hint_hmac configured -> 503 signing_unconfigured.
+    try testing.expectEqual(std.http.Status.service_unavailable, handleReq(&buf, .{
+        .method = .POST,
+        .target = "/api/v1/intel",
+        .body = env,
+        .now_ms = now,
+    }, ctx).status);
+
+    // With operator_hint_hmac configured -> 202 accepted.
+    ctx.operator_hint_hmac = intel.test_operator_hint_hmac_key;
+    try testing.expectEqual(std.http.Status.accepted, handleReq(&buf, .{
+        .method = .POST,
+        .target = "/api/v1/intel",
+        .body = env,
+        .now_ms = now,
+    }, ctx).status);
+
+    // Signed with collector key instead -> 400 bad_signature.
+    var wrong = hint;
+    const id2 = "intel_op_web_02";
+    @memcpy(wrong.id_buf[0..id2.len], id2);
+    wrong.id_len = id2.len;
+    try intel.signItem(intel.test_hmac_key, &wrong);
+    const wrong_env = std.fmt.bufPrint(&env_buf, "{{\"schema\":\"{s}\",\"id\":\"{s}\",\"source_id\":\"{s}\",\"kind\":\"operator_hint\",\"instrument\":\"BTC-USDT\",\"headline\":\"{s}\",\"body\":\"{s}\",\"claims\":{s},\"confidence\":0.700,\"as_of_ms\":{d},\"expires_ms\":{d},\"nonce\":\"{s}\",\"signature\":\"{s}\"}}", .{
+        intel.schema_id,
+        wrong.id(),
+        wrong.sourceId(),
+        wrong.headline(),
+        wrong.body(),
+        wrong.claimsJson(),
+        wrong.as_of_ms,
+        wrong.expires_ms,
+        wrong.nonce(),
+        wrong.signature(),
+    }) catch unreachable;
+    const r_bad = handleReq(&buf, .{
+        .method = .POST,
+        .target = "/api/v1/intel",
+        .body = wrong_env,
+        .now_ms = now,
+    }, ctx);
+    try testing.expectEqual(std.http.Status.bad_request, r_bad.status);
+    try testing.expect(std.mem.indexOf(u8, r_bad.body, "bad_signature") != null);
 }
 
 test "review endpoints require auth when token configured" {

@@ -84,9 +84,25 @@ pub const Admission = struct {
     verdict: Verdict,
     /// Stress equity at the admitted (or requested, if rejected) weight.
     stress_equity: Decimal,
-    /// Boundary floor: H × (1 − maxdd) + exit_reserve.
+    /// Effective admission floor (includes the extra retained budget, if any).
     floor: Decimal,
+    recovery_budget: bool = false,
 };
+
+/// Last tenth of the configured loss allowance, not a new HWM or a time window.
+/// Includes exhausted books; a positive budget is checked separately.
+pub fn inRecoveryBand(drawdown: Decimal, max_drawdown: Decimal) bool {
+    return drawdown.gte(max_drawdown.mul(Decimal.fromRaw(90_000_000), .up) catch return true);
+}
+
+fn sizingEquity(snap: SnapshotView, p: StressParams) AdmissionError!Decimal {
+    return (try equity_mod.conservativeEquity(.{
+        .cash_usdt = snap.cash_usdt,
+        .btc_total = snap.btc_total,
+        .liq_price = snap.liq_price,
+        .exit_costs = p.exit_costs,
+    })).equity;
+}
 
 /// Compute stress equity after rebalancing to `weight` and applying the shock.
 pub fn stressEquityAtWeight(
@@ -95,13 +111,7 @@ pub fn stressEquityAtWeight(
     p: StressParams,
 ) AdmissionError!Decimal {
     // Current conservative equity (pre-trade) as sizing base.
-    const pre = try equity_mod.conservativeEquity(.{
-        .cash_usdt = snap.cash_usdt,
-        .btc_total = snap.btc_total,
-        .liq_price = snap.liq_price,
-        .exit_costs = p.exit_costs,
-    });
-    const base = pre.equity;
+    const base = try sizingEquity(snap, p);
     if (!base.gt(Decimal.zero)) return Decimal.zero;
 
     // Target BTC value and delta traded at mark price.
@@ -176,11 +186,18 @@ pub fn heldExposure(
     };
 }
 
-pub fn admit(
+pub fn admit(snap: SnapshotView, proposal: ProposalView, max_drawdown: Decimal, p: StressParams) AdmissionError!Admission {
+    return admitWithPolicy(snap, proposal, max_drawdown, p, .standard);
+}
+
+pub const Policy = enum { standard, agent };
+
+pub fn admitWithPolicy(
     snap: SnapshotView,
     proposal: ProposalView,
     max_drawdown: Decimal,
     p: StressParams,
+    policy: Policy,
 ) AdmissionError!Admission {
     const floor = try boundaryFloor(snap, max_drawdown, p.exit_reserve);
 
@@ -196,22 +213,37 @@ pub fn admit(
     if (proposal.target_btc_weight.isNegative() or proposal.target_btc_weight.gt(Decimal.one))
         return rejected(.invalid_weight, snap, proposal.target_btc_weight, p, floor);
 
-    const current_weight = try currentBtcWeight(snap, p);
+    const equity = try sizingEquity(snap, p);
+    const current_weight = try weightAtEquity(snap, equity);
     const increases_risk = proposal.target_btc_weight.gt(current_weight);
     if (increases_risk and !sm.allowsRiskIncrease(snap.risk_mode))
         return rejected(.risk_mode_blocks, snap, proposal.target_btc_weight, p, floor);
     if (!increases_risk and !sm.allowsRiskReduction(snap.risk_mode))
         return rejected(.risk_mode_blocks, snap, proposal.target_btc_weight, p, floor);
 
+    // Protect half of the room *after* the exit reserve. Stress the total target,
+    // not the incremental order: splitting a buy cannot renew the loss budget.
+    if (policy == .agent and increases_risk and inRecoveryBand(try equity_mod.drawdown(snap.high_watermark, equity), max_drawdown)) {
+        const free = try equity.sub(floor);
+        if (!free.gt(Decimal.zero)) return rejected(.boundary_violated, snap, proposal.target_btc_weight, p, floor);
+        const retained = try free.mul(Decimal.fromRaw(50_000_000), .up);
+        var result = try sizeAgainstFloor(snap, proposal.target_btc_weight, p, current_weight, try floor.add(retained));
+        result.recovery_budget = true;
+        return result;
+    }
+    return sizeAgainstFloor(snap, proposal.target_btc_weight, p, current_weight, floor);
+}
+
+fn sizeAgainstFloor(snap: SnapshotView, target: Decimal, p: StressParams, current_weight: Decimal, floor: Decimal) AdmissionError!Admission {
     // Full requested weight admissible?
-    const e_req = try stressEquityAtWeight(snap, proposal.target_btc_weight, p);
+    const e_req = try stressEquityAtWeight(snap, target, p);
     if (e_req.gte(floor)) {
-        return .{ .verdict = .{ .approve = proposal.target_btc_weight }, .stress_equity = e_req, .floor = floor };
+        return .{ .verdict = .{ .approve = target }, .stress_equity = e_req, .floor = floor };
     }
 
     // Risk-reducing proposals that still fail stress are rejected outright —
     // shrinking a reduction would *keep more* risk than the agent asked to keep.
-    if (!increases_risk)
+    if (!target.gt(current_weight))
         return .{ .verdict = .{ .reject = .boundary_violated }, .stress_equity = e_req, .floor = floor };
 
     // Binary-search the largest admissible weight in [current, requested).
@@ -220,7 +252,7 @@ pub fn admit(
     if (!e_lo.gte(floor))
         return .{ .verdict = .{ .reject = .boundary_violated }, .stress_equity = e_req, .floor = floor };
 
-    var hi = proposal.target_btc_weight;
+    var hi = target;
     var iter: usize = 0;
     while (iter < 32) : (iter += 1) {
         const gap = try hi.sub(lo);
@@ -304,15 +336,13 @@ fn rejected(reason: RejectReason, snap: SnapshotView, weight: Decimal, p: Stress
 }
 
 pub fn currentBtcWeight(snap: SnapshotView, p: StressParams) AdmissionError!Decimal {
-    const pre = try equity_mod.conservativeEquity(.{
-        .cash_usdt = snap.cash_usdt,
-        .btc_total = snap.btc_total,
-        .liq_price = snap.liq_price,
-        .exit_costs = p.exit_costs,
-    });
-    if (!pre.equity.gt(Decimal.zero)) return Decimal.zero;
+    return weightAtEquity(snap, try sizingEquity(snap, p));
+}
+
+fn weightAtEquity(snap: SnapshotView, equity: Decimal) AdmissionError!Decimal {
+    if (!equity.gt(Decimal.zero)) return Decimal.zero;
     const btc_value = try snap.btc_total.mul(snap.mark_price, .down);
-    const w = try btc_value.div(pre.equity, .down);
+    const w = try btc_value.div(equity, .down);
     return Decimal.min(Decimal.max(w, Decimal.zero), Decimal.one);
 }
 
@@ -400,6 +430,40 @@ test "small weight approved, oversized weight reduced or rejected" {
         },
         .reject => {},
     }
+}
+
+test "recovery budget only tightens voluntary increases in the last tenth of the loss allowance" {
+    var s = baseSnapshot();
+    s.high_watermark = d("1000");
+    const buy = ProposalView{ .snapshot_version = s.version, .target_btc_weight = Decimal.one };
+    const p = baseParams();
+    for ([_][]const u8{ "911", "910", "905", "901", "900.5", "899" }) |cash| {
+        s.cash_usdt = d(cash);
+        const a = try admitWithPolicy(s, buy, d("0.10"), p, .agent);
+        const normal = try admit(s, buy, d("0.10"), p);
+        try testing.expect(normal.floor.eql(d("900.5")));
+        if (s.cash_usdt.lte(d("900.5"))) {
+            try testing.expect(a.verdict == .reject);
+        } else if (s.cash_usdt.gt(d("910"))) {
+            try testing.expectEqualDeep(normal, a);
+        } else {
+            try testing.expect(a.recovery_budget);
+            try testing.expect(a.verdict == .approve_reduced);
+            try testing.expect(a.verdict.approve_reduced.lt(normal.verdict.approve_reduced));
+            // After shock, including both trade and liquidation costs, at
+            // least as much surplus remains as the proposed book can lose.
+            const eq = try stressEquityAtWeight(s, a.verdict.approve_reduced, p);
+            try testing.expect((try eq.sub(normal.floor)).gte(try s.cash_usdt.sub(eq)));
+        }
+    }
+    // Already holding BTC: no second allowance; do not obstruct a reduction.
+    s.cash_usdt = d("856");
+    s.btc_total = d("0.0005");
+    const add = try admitWithPolicy(s, buy, d("0.10"), p, .agent);
+    try testing.expect(add.recovery_budget);
+    try testing.expect(add.verdict == .approve_reduced and add.verdict.approve_reduced.lt(d("0.07")));
+    const sell = ProposalView{ .snapshot_version = s.version, .target_btc_weight = Decimal.zero };
+    try testing.expectEqualDeep(try admit(s, sell, d("0.10"), p), try admitWithPolicy(s, sell, d("0.10"), p, .agent));
 }
 
 test "risk-reducing proposal allowed in exit_only" {
@@ -505,10 +569,10 @@ test "AC-RK2 fuzz: decimal extremes never panic; overflow fails closed; floor in
     const random = prng.random();
     const huge: i128 = 1_000_000_000_000 * dec.ONE_RAW; // 1e12 units
     const extremes = [_]i128{
-        0,                       1, // smallest positive raw
-        dec.ONE_RAW - 1,         dec.ONE_RAW,
-        dec.ONE_RAW + 1,         std.math.maxInt(i64),
-        huge,                    huge * 1_000_000, // 1e18 units
+        0,               1, // smallest positive raw
+        dec.ONE_RAW - 1, dec.ONE_RAW,
+        dec.ONE_RAW + 1, std.math.maxInt(i64),
+        huge, huge * 1_000_000, // 1e18 units
     };
     var pick = struct {
         r: std.Random,

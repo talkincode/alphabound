@@ -47,7 +47,12 @@ pub const PortfolioState = struct {
     bid_price: Decimal = Decimal.zero, // liquidation-side price
     mark_price: Decimal = Decimal.zero,
     conservative_equity: Decimal = Decimal.zero,
+    /// Current strategy cycle only. Lifetime accounting never gates a new cycle.
     high_watermark: Decimal = Decimal.zero,
+    lifetime_hwm: Decimal = Decimal.zero,
+    lifetime_drawdown: Decimal = Decimal.zero,
+    cycle_id: i64 = 1,
+    cycle_started_ms: i64 = 0,
     drawdown: Decimal = Decimal.zero,
     risk_mode: sm.RiskMode = .exit_only, // fail-closed until reconciled
     reconciled: bool = false,
@@ -277,7 +282,21 @@ pub const Engine = struct {
     pub fn restoreHwm(self: *Engine, hwm: Decimal) void {
         self.lockState();
         defer self.lock.unlock();
+        self.state.lifetime_hwm = hwm;
         self.state.high_watermark = hwm;
+        self.state.version += 1;
+    }
+
+    /// Owner only, after boot restore or a durable human-confirmed transaction.
+    /// No order, health transition, resume, or synthetic balance update.
+    pub fn installCycle(self: *Engine, id: i64, started: i64, peak: Decimal) void {
+        std.debug.assert(self.isOwner());
+        self.lockState();
+        defer self.lock.unlock();
+        self.state.cycle_id = id;
+        self.state.cycle_started_ms = started;
+        self.state.high_watermark = peak;
+        self.state.drawdown = if (self.state.conservative_equity.gt(Decimal.zero)) equity_mod.drawdown(peak, self.state.conservative_equity) catch Decimal.one else Decimal.zero;
         self.state.version += 1;
     }
 
@@ -331,6 +350,7 @@ pub const Engine = struct {
                 self.state.high_watermark = Decimal.max(self.state.high_watermark, r.hwm_from_db);
                 if (!r.flow_equity_before.eql(Decimal.zero) or !r.flow_equity_after.eql(Decimal.zero)) {
                     self.state.flow_epoch +%= 1;
+                    self.state.lifetime_hwm = try equity_mod.adjustHighWatermarkForFlow(self.state.lifetime_hwm, r.flow_equity_before, r.flow_equity_after);
                     self.state.high_watermark = try equity_mod.adjustHighWatermarkForFlow(
                         self.state.high_watermark,
                         r.flow_equity_before,
@@ -422,8 +442,11 @@ pub const Engine = struct {
             if (self.state.reconciled and advance_hwm and !self.state.account_projected and self.state.accounting_ok and self.state.freshness.marketFresh(now_ms)) {
                 // HWM only advances on reconciled data — unconfirmed balances
                 // must not raise the boundary reference (§5.1 conservatism).
+                self.state.lifetime_hwm = equity_mod.updateHighWatermark(self.state.lifetime_hwm, r.equity);
                 self.state.high_watermark = equity_mod.updateHighWatermark(self.state.high_watermark, r.equity);
             }
+            self.state.lifetime_hwm = Decimal.max(self.state.lifetime_hwm, self.state.high_watermark);
+            self.state.lifetime_drawdown = try equity_mod.drawdown(self.state.lifetime_hwm, r.equity);
             self.state.drawdown = try equity_mod.drawdown(self.state.high_watermark, r.equity);
         }
         self.evaluateHealth(now_ms);
@@ -456,6 +479,21 @@ pub const Engine = struct {
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
+
+test "a confirmed cycle changes risk peak, not wealth, historical performance or halt" {
+    var e = testEngine();
+    e.restoreHwm(d("1000"));
+    _ = try e.apply(.{ .market_tick = .{ .ts_ms = 100, .bid = d("100"), .mark = d("100") } });
+    _ = try e.apply(.{ .reconcile_result = .{ .ts_ms = 100, .cash_usdt = d("950"), .btc_total = .zero, .btc_available = .zero, .hwm_from_db = d("1000"), .clean = true } });
+    _ = try e.apply(.{ .risk_trigger = .fatal });
+    e.installCycle(2, 101, d("950"));
+    _ = try e.apply(.{ .market_tick = .{ .ts_ms = 102, .bid = d("101"), .mark = d("101") } });
+    const s = e.snapshot();
+    try testing.expect(s.cycle_id == 2 and s.cycle_started_ms == 101);
+    try testing.expect(s.high_watermark.eql(d("950")) and s.drawdown.isZero());
+    try testing.expect(s.lifetime_hwm.eql(d("1000")) and s.lifetime_drawdown.eql(d("0.05")));
+    try testing.expect(s.cash_usdt.eql(d("950")) and s.btc_total.isZero() and s.risk_mode == .halted);
+}
 
 fn d(s: []const u8) Decimal {
     return Decimal.parse(s) catch unreachable;

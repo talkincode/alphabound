@@ -23,6 +23,7 @@ pub const MAX_MEMORIES = 12;
 pub const MAX_SELF_ITEMS = 10;
 pub const MAX_ATTRIBUTION_WINDOWS = 4;
 pub const MAX_INTEL = 8;
+pub const MAX_OPERATOR_HINTS = 3;
 
 pub const Input = struct {
     snapshot: state_mod.PortfolioState,
@@ -49,6 +50,8 @@ pub const Input = struct {
     facts: ReviewFacts = .{},
     /// Ranked external intel JSON objects (untrusted). Empty when none.
     intel: []const []const u8 = &.{},
+    /// Active operator directional hints (reference only, newest first, max 3).
+    operator_hints: []const []const u8 = &.{},
     /// Immutable risk boundary echoed verbatim into the context.
     max_drawdown: Decimal,
     instrument: []const u8,
@@ -59,17 +62,35 @@ pub const Input = struct {
     min_notional: Decimal = Decimal.zero,
     /// Venue quantity increment. Default is the smallest representable BTC unit.
     lot_size: Decimal = Decimal.fromRaw(1),
+
+    pub fn requiredReviews(self: Input) ExposureReviewRequirements {
+        var r = exposureReviewRequirements(self.snapshot, self.min_size, self.min_notional, self.lot_size);
+        if (self.facts.flat_reentry) |probe| {
+            if (probe == .blocked) r.add_eval_required = false;
+        }
+        return r;
+    }
 };
 
 /// Opportunity-cost facts for self-review. Counts and marks only — no advice.
 pub const ReviewFacts = struct {
     hold_streak: u32 = 0,
+    /// Size-only counterfactual for a flat book close to its drawdown limit.
+    /// Supplied by the host; the model cannot probe or configure the kernel.
+    flat_reentry: ?FlatReentry = null,
+    /// Pre-rendered completed-bar market-structure signals when flat (facts only).
+    flat_reentry_signals: ?[]const u8 = null,
     /// Wall-clock ms since the newest fill; null if the book has never traded.
     ms_since_last_fill: ?i64 = null,
     has_benchmark: bool = false,
     shadow_return: Decimal = Decimal.zero,
     bh_return: Decimal = Decimal.zero,
     alpha_return: Decimal = Decimal.zero,
+};
+
+pub const FlatReentry = union(enum) {
+    fits: struct { max_target_weight: Decimal, buy_notional: Decimal, stress_equity: Decimal, floor: Decimal },
+    blocked: []const u8,
 };
 
 /// Required counterfactuals on every HOLD, not instructions to trade.
@@ -172,7 +193,7 @@ pub fn render(buf: []u8, input: Input) ContextError![]const u8 {
 fn writeContext(w: *std.Io.Writer, input: Input) !void {
     const s = input.snapshot;
     try w.writeAll("{\"current_state\":{");
-    try w.print("\"snapshot_version\":{d},\"as_of_ms\":{d},", .{ s.version, s.as_of_ms });
+    try w.print("\"snapshot_version\":{d},\"as_of_ms\":{d},\"strategy_cycle_id\":{d},\"cycle_started_ms\":{d},", .{ s.version, s.as_of_ms, s.cycle_id, s.cycle_started_ms });
     try w.print("\"instrument\":\"{s}\",", .{input.instrument});
     try w.print("\"cash_usdt\":\"{f}\",\"btc_total\":\"{f}\",\"btc_available\":\"{f}\",", .{ s.cash_usdt, s.btc_total, s.btc_available });
     try w.print("\"bid_price\":\"{f}\",\"mark_price\":\"{f}\",", .{ s.bid_price, s.mark_price });
@@ -277,6 +298,14 @@ fn writeContext(w: *std.Io.Writer, input: Input) !void {
     }
     try w.writeAll("],");
 
+    try w.writeAll("\"operator_hints\":[");
+    const hint_n = @min(input.operator_hints.len, MAX_OPERATOR_HINTS);
+    for (input.operator_hints[0..hint_n], 0..) |row, i| {
+        if (i > 0) try w.writeByte(',');
+        try w.writeAll(row);
+    }
+    try w.writeAll("],");
+
     // Immutable boundary: stated, not negotiable, never sourced from agent input.
     try w.writeAll("\"risk_rules\":{");
     try w.print("\"max_drawdown\":\"{f}\",", .{input.max_drawdown});
@@ -309,7 +338,23 @@ fn writeReviewFacts(w: *std.Io.Writer, input: Input) !void {
     } else {
         try w.writeAll("\"shadow_return\":null,\"bh_return\":null,\"alpha_return\":null,");
     }
-    const required = exposureReviewRequirements(input.snapshot, input.min_size, input.min_notional, input.lot_size);
+    try w.writeAll("\"flat_reentry\":");
+    if (f.flat_reentry) |probe| switch (probe) {
+        .fits => |p| try w.print("{{\"size_status\":\"fits\",\"max_target_btc_weight\":\"{f}\",\"buy_notional\":\"{f}\",\"stress_equity\":\"{f}\",\"effective_floor\":\"{f}\"}},", .{ p.max_target_weight, p.buy_notional, p.stress_equity, p.floor }),
+        .blocked => |reason| {
+            try w.writeAll("{\"size_status\":\"blocked\",\"reason\":");
+            try std.json.Stringify.value(reason, .{}, w);
+            try w.writeAll("},");
+        },
+    } else try w.writeAll("null,");
+    if (input.snapshot.btc_total.isZero()) {
+        const unavailable_signals =
+            "{\"basis\":\"completed_bars_only\",\"reversal\":{\"status\":\"unavailable\",\"1D_regime\":null,\"1D_close\":null,\"1D_sma20\":null,\"1D_close_above_sma20\":null,\"4H_regime\":null,\"4H_close\":null,\"4H_sma20\":null,\"4H_close_above_sma20\":null,\"4H_close_above_prior_high\":null},\"consolidation_end\":{\"status\":\"unavailable\",\"timeframe\":null,\"range_high\":null,\"range_low\":null,\"last_close\":null}}";
+        try w.writeAll("\"flat_reentry_signals\":");
+        try w.writeAll(f.flat_reentry_signals orelse unavailable_signals);
+        try w.writeByte(',');
+    }
+    const required = input.requiredReviews();
     try w.print("\"add_eval_required\":{},\"reduce_eval_required\":{},", .{ required.add_eval_required, required.reduce_eval_required });
     // Legacy JSON aliases share the same capacity rule, never weight/streak bands.
     try w.print("\"position_tension\":{},\"cash_tension\":{}", .{ required.reduce_eval_required, required.add_eval_required });
@@ -431,6 +476,8 @@ test "render is deterministic and structurally complete" {
     try testing.expect(obj.get("tool_observations") != null);
     try testing.expect(obj.get("self_review") != null);
     try testing.expect(obj.get("intel") != null);
+    try testing.expect(obj.get("operator_hints") != null);
+    try testing.expectEqual(@as(usize, 0), obj.get("operator_hints").?.array.items.len);
     try testing.expect(obj.get("risk_rules") != null);
 
     const sr = obj.get("self_review").?.object;
@@ -818,4 +865,67 @@ test "render exposes capacity requirements and legacy aliases independent of HOL
         try testing.expectEqual(facts.get("add_eval_required").?.bool, facts.get("cash_tension").?.bool);
         try testing.expectEqual(facts.get("reduce_eval_required").?.bool, facts.get("position_tension").?.bool);
     }
+}
+
+test "operator_hints renders separately from intel, preserves label, and caps at 3" {
+    var reg = tools_mod.Registry{};
+    var buf: [8192]u8 = undefined;
+    var input = testInput(&reg, &.{});
+    const ext = [_][]const u8{
+        "{\"id\":\"intel_ext_1\",\"source_id\":\"collector.macro\",\"kind\":\"macro\",\"instrument\":\"BTC-USDT\",\"headline\":\"ETF flows positive\",\"body\":\"External note\",\"claims\":[{\"text\":\"inflows\",\"polarity\":\"bull\"}],\"tags\":[],\"confidence\":\"0.800\",\"grade\":\"A\",\"score\":\"0.750\",\"as_of_ms\":1700000000000,\"expires_ms\":1700086400000,\"untrusted\":true}",
+    };
+    const hints = [_][]const u8{
+        "{\"id\":\"intel_op_4\",\"label\":\"operator_directional_suggestion_reference_only\",\"headline\":\"Hint four newest\",\"body\":\"body4\",\"claims\":[{\"text\":\"c4\",\"polarity\":\"bull\"}],\"confidence\":\"0.800\",\"as_of_ms\":1700000004000,\"expires_ms\":1700086404000}",
+        "{\"id\":\"intel_op_3\",\"label\":\"operator_directional_suggestion_reference_only\",\"headline\":\"Hint three\",\"body\":\"body3\",\"claims\":[{\"text\":\"c3\",\"polarity\":\"neutral\"}],\"confidence\":\"0.600\",\"as_of_ms\":1700000003000,\"expires_ms\":1700086403000}",
+        "{\"id\":\"intel_op_2\",\"label\":\"operator_directional_suggestion_reference_only\",\"headline\":\"Hint two\",\"body\":\"body2\",\"claims\":[{\"text\":\"c2\",\"polarity\":\"bear\"}],\"confidence\":\"0.500\",\"as_of_ms\":1700000002000,\"expires_ms\":1700086402000}",
+        "{\"id\":\"intel_op_1\",\"label\":\"operator_directional_suggestion_reference_only\",\"headline\":\"Hint one dropped\",\"body\":\"body1\",\"claims\":[{\"text\":\"c1\",\"polarity\":\"bull\"}],\"confidence\":\"0.900\",\"as_of_ms\":1700000001000,\"expires_ms\":1700086401000}",
+    };
+    input.intel = &ext;
+    input.operator_hints = &hints;
+    const rendered = try render(&buf, input);
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, rendered, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    const intel_arr = obj.get("intel").?.array.items;
+    try testing.expectEqual(@as(usize, 1), intel_arr.len);
+    try testing.expectEqualStrings("intel_ext_1", intel_arr[0].object.get("id").?.string);
+
+    const hint_arr = obj.get("operator_hints").?.array.items;
+    try testing.expectEqual(@as(usize, MAX_OPERATOR_HINTS), hint_arr.len);
+    try testing.expectEqualStrings("intel_op_4", hint_arr[0].object.get("id").?.string);
+    try testing.expectEqualStrings("operator_directional_suggestion_reference_only", hint_arr[0].object.get("label").?.string);
+    try testing.expectEqualStrings("intel_op_3", hint_arr[1].object.get("id").?.string);
+    try testing.expectEqualStrings("intel_op_2", hint_arr[2].object.get("id").?.string);
+}
+
+test "flat_reentry_signals renders only when book is flat and defaults to unavailable" {
+    var reg = tools_mod.Registry{};
+    var buf: [8192]u8 = undefined;
+    var input = testInput(&reg, &.{});
+
+    // Non-flat book: flat_reentry_signals is omitted.
+    const r_non_flat = try render(&buf, input);
+    var p_non_flat = try std.json.parseFromSlice(std.json.Value, testing.allocator, r_non_flat, .{});
+    defer p_non_flat.deinit();
+    const nf_facts = p_non_flat.value.object.get("self_review").?.object.get("facts").?.object;
+    try testing.expect(nf_facts.get("flat_reentry_signals") == null);
+
+    // Flat book without candle signals: defaults to unavailable.
+    input.snapshot.btc_total = Decimal.zero;
+    input.snapshot.btc_available = Decimal.zero;
+    const r_flat_default = try render(&buf, input);
+    var p_flat_default = try std.json.parseFromSlice(std.json.Value, testing.allocator, r_flat_default, .{});
+    defer p_flat_default.deinit();
+    const f_sig = p_flat_default.value.object.get("self_review").?.object.get("facts").?.object.get("flat_reentry_signals").?.object;
+    try testing.expectEqualStrings("unavailable", f_sig.get("reversal").?.object.get("status").?.string);
+    try testing.expectEqualStrings("unavailable", f_sig.get("consolidation_end").?.object.get("status").?.string);
+
+    // Flat book with pre-rendered signals: echoed verbatim.
+    input.facts.flat_reentry_signals = "{\"basis\":\"completed_bars_only\",\"reversal\":{\"status\":\"confirmed\"},\"consolidation_end\":{\"status\":\"breakout_up\",\"range_high\":66000.0,\"range_low\":64000.0,\"last_close\":67000.0}}";
+    const r_flat = try render(&buf, input);
+    var p_flat = try std.json.parseFromSlice(std.json.Value, testing.allocator, r_flat, .{});
+    defer p_flat.deinit();
+    const f_sig2 = p_flat.value.object.get("self_review").?.object.get("facts").?.object.get("flat_reentry_signals").?.object;
+    try testing.expectEqualStrings("confirmed", f_sig2.get("reversal").?.object.get("status").?.string);
+    try testing.expectEqualStrings("breakout_up", f_sig2.get("consolidation_end").?.object.get("status").?.string);
 }

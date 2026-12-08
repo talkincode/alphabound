@@ -27,7 +27,7 @@ fn nowMs() i64 {
     return clock.SystemClock.clock().wallMs();
 }
 
-pub const EQUITY_JSON_BUFFER_BYTES: usize = 64 * 1024;
+pub const EQUITY_JSON_BUFFER_BYTES: usize = 96 * 1024;
 pub const EVENTS_JSON_BUFFER_BYTES: usize = 32 * 1024;
 /// Non-ok agent runs (newest 300, ~200 B each) for /api/v1/agent-runs filters.
 pub const AGENT_PROBLEMS_BUFFER_BYTES: usize = 65536;
@@ -130,6 +130,7 @@ pub const WebState = struct {
     param_versions_len: usize = 2,
     intel_inbox: ?*intel_inbox.Inbox = null,
     intel_hmac: []const u8 = "",
+    operator_hint_hmac: []const u8 = "",
     /// Stable for the process. The web thread opens it only for parameter writes.
     param_db_path: [:0]const u8 = "",
     param_allow_unbacked_apply: bool = false,
@@ -141,6 +142,8 @@ pub const WebState = struct {
     strategy_review_kick: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     strategy_review_running: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// Private writing lane controls (never public).
+    cycle_inbox: @import("../risk/cycle.zig").Inbox = .{},
+    cycle_limit: dec.Decimal = dec.Decimal.fromRaw(10_000_000),
     writing_kick_article: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     writing_kick_journal: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     writing_running: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -383,11 +386,14 @@ pub const WebState = struct {
                     .param_versions_json = Tls.param_versions[0..Tls.param_versions_len],
                     .intel_inbox = self.intel_inbox,
                     .intel_hmac = self.intel_hmac,
+                    .operator_hint_hmac = self.operator_hint_hmac,
                     .param_db_path = self.param_db_path,
                     .param_allow_unbacked_apply = self.param_allow_unbacked_apply,
                     .param_min_trade_notional = self.param_min_trade_notional,
                     .strategy_review_kick = &self.strategy_review_kick,
                     .strategy_review_running = &self.strategy_review_running,
+                    .cycle_inbox = &self.cycle_inbox,
+                    .cycle_limit = self.cycle_limit,
                     .writing_kick_article = &self.writing_kick_article,
                     .writing_kick_journal = &self.writing_kick_journal,
                     .writing_running = &self.writing_running,

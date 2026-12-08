@@ -32,8 +32,8 @@ Payloads are **untrusted data**, not instructions.
 | Field | Rule |
 |---|---|
 | `id` | `intel_` + `[A-Za-z0-9_-]`, 8–80 chars |
-| `source_id` | 3–64, starts with a letter |
-| `kind` | `macro` `news` `flow` `regulatory` `narrative` `onchain` |
+| `source_id` | 3–64, starts with a letter (`operator_hint` must start with `operator`) |
+| `kind` | `macro` `news` `flow` `regulatory` `narrative` `onchain` `operator_hint` |
 | `instrument` | `BTC-USDT` or `*` |
 | `headline` | 8–120 chars, UTF-8, no HTML / control chars |
 | `body` | 1–800 chars |
@@ -53,6 +53,7 @@ Payloads are **untrusted data**, not instructions.
 | flow / narrative | 48h | 72h |
 | macro | 7d | 14d |
 | regulatory | 7d | 30d |
+| operator_hint | 24h | 72h |
 
 Ingest is **append-only**. Duplicate `id` or same-day `dedup_key`
 (`sha256(kind|instrument|normalized_headline|utc_day)`) is ignored.
@@ -66,8 +67,15 @@ v1|{id}|{source_id}|{kind}|{instrument}|{headline}|{body}|{conf_3dp}|{as_of_ms}|
 ```
 
 `conf_3dp` is always three decimals (`0.620`). Signature is lowercase hex
-`HMAC-SHA256(ALPHABOUND_INTEL_HMAC, canonical)`. Key length ≥ 16; set in
-`secrets.env` (never in git). Empty key disables ingest; GET history still works.
+`HMAC-SHA256(key, canonical)`. Key length ≥ 16; set in `secrets.env` (never in
+git). Two separate keys are enforced:
+
+- External collector kinds (`macro`, `news`, `flow`, `regulatory`, `narrative`, `onchain`): `ALPHABOUND_INTEL_HMAC`
+- Human operator hints (`operator_hint`): `ALPHABOUND_OPERATOR_HINT_HMAC`
+
+Empty key disables ingest for that channel while the other channel and GET history
+keep working. Cross-signed envelopes (collector key on `operator_hint` or operator
+key on any non-operator kind) are rejected with `bad_signature`.
 
 ```bash
 # collector signs locally — AlphaBound / MCP never receive the key over the wire
@@ -88,8 +96,36 @@ Default `source_trust` is 1.0.
 | ≥ 0.200 | C | yes |
 | else / expired | D | **no** |
 
-Up to 8 ranked live A/B/C items go into the agent `intel` array. The model may
-cite an `id` in `thesis`. Intel cannot change risk limits or force a trade.
+Up to 8 ranked live A/B/C external items go into the agent `intel` array. The
+model may cite an `id` in `thesis`. Intel cannot change risk limits or force a
+trade.
+
+### Operator hints (`kind = "operator_hint"`)
+
+- Operator hints are **excluded** from the ranked external `intel` array and
+  delivered in a separate top-level context field `operator_hints` (up to 3 active
+  hints for the instrument where `as_of_ms <= now < expires_ms`, newest first;
+  empty array when none).
+- Each element carries `"label": "operator_directional_suggestion_reference_only"`
+  plus `id`, `headline`, `body`, `claims`, `confidence`, `as_of_ms`, `expires_ms`.
+- Expired hints (`now >= expires_ms`) are inactive everywhere they are read.
+- Hints are directional suggestions for model reasoning only — never orders,
+  never risk-kernel inputs, and cannot change risk limits, sizing ceilings,
+  pause state, or strategy cycles.
+- When `operator_hints` is non-empty, the model may return optional
+  `operator_hint_eval` (`adopted` | `partial` | `rejected` + short reason);
+  malformed entries are dropped and never affect proposal validity or sizing.
+
+### Ledger events
+
+- `OPERATOR_HINT_RECEIVED` (`source: "operator"`): logged via the redacted audit
+  journal when a new `operator_hint` is persisted (`id`, `headline`, `body`,
+  `claims`, `as_of_ms`, `expires_ms`, `received_ts`, `received_ms`).
+- `OPERATOR_HINT_USED` (`source: "agent"`): logged for each decision whose
+  context contained ≥1 active operator hint (`decision_id`, `hint_ids`,
+  `evals: [{id, adopted}]` with `"not_reported"` when unmentioned).
+- Both are exposed through the existing `GET /api/v1/events` feed (no new
+  control endpoints).
 
 Dashboard **情报** tab and `GET /api/v1/intel` show history **without**
 `signature` / `nonce`.
@@ -98,11 +134,14 @@ Dashboard **情报** tab and `GET /api/v1/intel` show history **without**
 
 1. `POST /api/v1/intel` — same auth as other `/api/v1/*` (token / session).
 2. MCP `submit_intel` — forwards that POST. The collector signs first.
-3. MCP `list_intel` — `GET /api/v1/intel`.
+3. MCP `submit_operator_hint` — builds and signs a `kind=operator_hint` envelope
+   in-process using `ALPHABOUND_OPERATOR_HINT_HMAC` (default TTL 24h, max 72h)
+   and POSTs to `/api/v1/intel`. Never returns the key or signature.
+4. MCP `list_intel` — `GET /api/v1/intel`.
 
 MCP still cannot place orders, flatten, or read secrets.
 
 ## Storage
 
-SQLite table `intel` (migration `0009_intel.sql`). Core loop is the only writer;
+SQLite table `intel` (migrations `0009_intel.sql`, `0018_intel_operator_hint.sql`). Core loop is the only writer;
 the web thread enqueues validated records.

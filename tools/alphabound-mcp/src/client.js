@@ -1,3 +1,5 @@
+import crypto from "node:crypto";
+
 export const DEFAULT_API_BASE = "http://127.0.0.1:18180";
 
 /** Resolve base/token at call time so CLI/tests can use env without re-importing. */
@@ -112,6 +114,9 @@ export async function callTool(name, args = {}, overrides = {}) {
   }
   const path = tool.method === "POST" ? tool.path : `${tool.path}${buildQuery(tool, args)}`;
   let payload = args || {};
+  if (tool.method === "POST" && tool.buildPayload) {
+    payload = tool.buildPayload(payload, overrides);
+  }
   if (tool.method === "POST" && tool.forceSource) {
     payload = { ...payload, source: tool.forceSource };
   }
@@ -127,6 +132,129 @@ export async function callTool(name, args = {}, overrides = {}) {
     data,
   };
 }
+
+export function formatConf3(confidence) {
+  if (typeof confidence !== "number" || !Number.isFinite(confidence) || confidence < 0 || confidence > 1) {
+    throw new Error("confidence must be a finite number in [0, 1]");
+  }
+  const milles = Math.round(confidence * 1000);
+  const whole = Math.floor(milles / 1000);
+  const frac = String(milles % 1000).padStart(3, "0");
+  return `${whole}.${frac}`;
+}
+
+export function canonicalIntelString(env) {
+  const conf3 = formatConf3(env.confidence);
+  return `v1|${env.id}|${env.source_id}|${env.kind}|${env.instrument}|${env.headline}|${env.body}|${conf3}|${env.as_of_ms}|${env.expires_ms}|${env.nonce}`;
+}
+
+export function signIntelCanonical(key, canonical) {
+  if (typeof key !== "string" || key.length < 16) {
+    throw new Error("ALPHABOUND_OPERATOR_HINT_HMAC is missing or shorter than 16 characters");
+  }
+  return crypto.createHmac("sha256", key).update(canonical, "utf8").digest("hex");
+}
+
+export function buildOperatorHintEnvelope(args = {}, overrides = {}) {
+  if (!args || typeof args !== "object" || Array.isArray(args)) {
+    throw new Error("submit_operator_hint requires an object payload");
+  }
+  const allowed = new Set(["headline", "body", "direction", "confidence", "ttl_hours"]);
+  for (const k of Object.keys(args)) {
+    if (!allowed.has(k)) {
+      throw new Error(`submit_operator_hint: unknown parameter "${k}"`);
+    }
+  }
+  const { headline, body, direction, confidence } = args;
+  if (typeof headline !== "string") {
+    throw new Error("headline must be a string (8-120 bytes)");
+  }
+  const hlBytes = Buffer.byteLength(headline, "utf8");
+  if (hlBytes < 8 || hlBytes > 120) {
+    throw new Error(`headline must be 8-120 UTF-8 bytes (got ${hlBytes})`);
+  }
+  if (typeof body !== "string") {
+    throw new Error("body must be a string (1-800 bytes)");
+  }
+  const bodyBytes = Buffer.byteLength(body, "utf8");
+  if (bodyBytes < 1 || bodyBytes > 800) {
+    throw new Error(`body must be 1-800 UTF-8 bytes (got ${bodyBytes})`);
+  }
+  if (!["bull", "bear", "neutral"].includes(direction)) {
+    throw new Error("direction must be one of: bull, bear, neutral");
+  }
+  const conf3 = formatConf3(confidence);
+  const ttlRaw = args.ttl_hours === undefined || args.ttl_hours === null ? 24 : args.ttl_hours;
+  if (typeof ttlRaw !== "number" || !Number.isInteger(ttlRaw) || ttlRaw < 1 || ttlRaw > 72) {
+    throw new Error(`ttl_hours must be an integer between 1 and 72 (got ${ttlRaw})`);
+  }
+  const key =
+    overrides.operatorHintHmac !== undefined
+      ? String(overrides.operatorHintHmac)
+      : process.env.ALPHABOUND_OPERATOR_HINT_HMAC || "";
+  if (key.length < 16) {
+    throw new Error("ALPHABOUND_OPERATOR_HINT_HMAC is missing or shorter than 16 characters");
+  }
+  const asOfMs = overrides.nowMs !== undefined ? Math.trunc(overrides.nowMs) : Date.now();
+  const expiresMs = asOfMs + ttlRaw * 3_600_000;
+  const nonce = overrides.nonce || crypto.randomBytes(16).toString("hex");
+  const id = overrides.id || `intel_op_${asOfMs}${crypto.randomBytes(4).toString("hex")}`;
+  const envelope = {
+    schema: "alphabound.intel.v1",
+    id,
+    source_id: "operator.mcp",
+    kind: "operator_hint",
+    instrument: "BTC-USDT",
+    headline,
+    body,
+    claims: [{ text: headline, polarity: direction }],
+    confidence: Number(conf3),
+    as_of_ms: asOfMs,
+    expires_ms: expiresMs,
+    nonce,
+  };
+  const canonical = canonicalIntelString(envelope);
+  const signature = signIntelCanonical(key, canonical);
+  return { ...envelope, signature };
+}
+
+export const OPERATOR_HINT_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["headline", "body", "direction", "confidence"],
+  properties: {
+    headline: {
+      type: "string",
+      minLength: 8,
+      maxLength: 120,
+      description: "Short directional summary (8-120 UTF-8 bytes; no HTML)",
+    },
+    body: {
+      type: "string",
+      minLength: 1,
+      maxLength: 800,
+      description: "Operator market rationale (1-800 UTF-8 bytes; reference only)",
+    },
+    direction: {
+      type: "string",
+      enum: ["bull", "bear", "neutral"],
+      description: "Directional leaning: bull | bear | neutral",
+    },
+    confidence: {
+      type: "number",
+      minimum: 0,
+      maximum: 1,
+      description: "Operator confidence in [0, 1]",
+    },
+    ttl_hours: {
+      type: "integer",
+      minimum: 1,
+      maximum: 72,
+      default: 24,
+      description: "Lifetime in hours (integer 1-72, default 24; >72 rejected)",
+    },
+  },
+};
 
 /** Pre-signed alphabound.intel.v1 envelope. MCP never holds INTEL_HMAC. */
 export const INTEL_ENVELOPE_SCHEMA = {
@@ -471,6 +599,15 @@ export const TOOLS = [
     path: "/api/v1/intel",
     method: "POST",
     inputSchema: INTEL_ENVELOPE_SCHEMA,
+  },
+  {
+    name: "submit_operator_hint",
+    description:
+      "Submit a signed reference-only directional hint (kind=operator_hint) for the decision agent via POST /api/v1/intel. Signed in-process with ALPHABOUND_OPERATOR_HINT_HMAC (separate from collector ALPHABOUND_INTEL_HMAC). Only influences model reasoning — not a trading/control write, never places or cancels orders, never unpauses, and cannot change risk limits, sizing ceilings, or strategy cycles. Default TTL 24h, max 72h.",
+    path: "/api/v1/intel",
+    method: "POST",
+    inputSchema: OPERATOR_HINT_SCHEMA,
+    buildPayload: buildOperatorHintEnvelope,
   },
 ];
 

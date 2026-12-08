@@ -133,6 +133,230 @@ pub fn formatHtfStructureWithLong(
 /// Daily bars fetched for the multi-month view (one OKX request).
 pub const LONG_DAILY_MAX: usize = 200;
 
+/// Existing HTF structure lookback window (bars) shared by `writeBarStructure`
+/// and `computeFlatReentrySignals` — no new tuned thresholds.
+pub const HTF_RANGE_PERIOD: usize = 20;
+
+pub const ReversalStatus = enum {
+    confirmed,
+    continuation,
+    unconfirmed,
+    unavailable,
+
+    pub fn text(self: ReversalStatus) []const u8 {
+        return @tagName(self);
+    }
+};
+
+pub const ConsolidationEndStatus = enum {
+    breakout_up,
+    breakout_down,
+    inside_range,
+    unavailable,
+
+    pub fn text(self: ConsolidationEndStatus) []const u8 {
+        return @tagName(self);
+    }
+};
+
+pub const BarRegimeEvidence = struct {
+    regime: Regime,
+    close: f64,
+    sma20: f64,
+    slope_pct: f64,
+    close_above_sma20: bool,
+};
+
+pub const FlatReentrySignals = struct {
+    reversal_status: ReversalStatus = .unavailable,
+    daily: ?BarRegimeEvidence = null,
+    h4: ?BarRegimeEvidence = null,
+    h4_close_above_prior_high: ?bool = null,
+
+    consolidation_status: ConsolidationEndStatus = .unavailable,
+    consolidation_timeframe: ?[]const u8 = null,
+    range_high: ?f64 = null,
+    range_low: ?f64 = null,
+    last_close: ?f64 = null,
+};
+
+fn completedWindow(newest_first: []const Candle) []const Candle {
+    if (newest_first.len == 0) return &.{};
+    const start: usize = if (market.candleConfirmed(newest_first[0]) == true) 0 else 1;
+    var end = start;
+    while (end < newest_first.len and end - start < 64 and market.candleConfirmed(newest_first[end]) == true) : (end += 1) {}
+    return newest_first[start..end];
+}
+
+fn barRegimeEvidence(completed_newest_first: []const Candle, slope_threshold_pct: f64) ?BarRegimeEvidence {
+    if (completed_newest_first.len < HTF_RANGE_PERIOD + SLOPE_LOOKBACK) return null;
+    const close = completed_newest_first[0].close.toF64Lossy();
+    var sma: f64 = 0;
+    for (completed_newest_first[0..HTF_RANGE_PERIOD]) |c| sma += c.close.toF64Lossy();
+    sma /= @as(f64, @floatFromInt(HTF_RANGE_PERIOD));
+    var sma_prev: f64 = 0;
+    for (completed_newest_first[SLOPE_LOOKBACK .. SLOPE_LOOKBACK + HTF_RANGE_PERIOD]) |c| sma_prev += c.close.toF64Lossy();
+    sma_prev /= @as(f64, @floatFromInt(HTF_RANGE_PERIOD));
+    const slope_pct = if (sma_prev > 0) (sma - sma_prev) / sma_prev * 100.0 else 0.0;
+    const regime = classifyRegime(close, sma, slope_pct, slope_threshold_pct);
+    return .{
+        .regime = regime,
+        .close = close,
+        .sma20 = sma,
+        .slope_pct = slope_pct,
+        .close_above_sma20 = close > sma,
+    };
+}
+
+fn hadPriorDownState(completed_newest_first: []const Candle, slope_threshold_pct: f64) bool {
+    if (completed_newest_first.len < HTF_RANGE_PERIOD + SLOPE_LOOKBACK) return false;
+    const prev_close = completed_newest_first[SLOPE_LOOKBACK].close.toF64Lossy();
+    var sma_prev: f64 = 0;
+    for (completed_newest_first[SLOPE_LOOKBACK .. SLOPE_LOOKBACK + HTF_RANGE_PERIOD]) |c| {
+        sma_prev += c.close.toF64Lossy();
+    }
+    sma_prev /= @as(f64, @floatFromInt(HTF_RANGE_PERIOD));
+    if (prev_close < sma_prev) return true;
+    if (barRegimeEvidence(completed_newest_first[SLOPE_LOOKBACK..], slope_threshold_pct)) |prev_ev| {
+        if (prev_ev.regime == .trend_down) return true;
+    }
+    return false;
+}
+
+/// Deterministic market-structure facts for an all-cash book, derived strictly
+/// from completed 1D/4H bars using existing `classifyRegime` / `breakoutAgainst`
+/// constants. Advisory facts for model reasoning only — never an order trigger.
+pub fn computeFlatReentrySignals(
+    daily_newest_first: []const Candle,
+    h4_newest_first: []const Candle,
+) FlatReentrySignals {
+    var out = FlatReentrySignals{};
+    const d1_completed = completedWindow(daily_newest_first);
+    const h4_completed = completedWindow(h4_newest_first);
+
+    out.daily = barRegimeEvidence(d1_completed, TREND_SLOPE_PCT_1D);
+    out.h4 = barRegimeEvidence(h4_completed, TREND_SLOPE_PCT_4H);
+
+    const h4_bo: ?Breakout = if (h4_completed.len > HTF_RANGE_PERIOD)
+        breakoutAgainst(h4_completed[0], h4_completed[1..], HTF_RANGE_PERIOD)
+    else
+        null;
+    const d1_bo: ?Breakout = if (d1_completed.len > HTF_RANGE_PERIOD)
+        breakoutAgainst(d1_completed[0], d1_completed[1..], HTF_RANGE_PERIOD)
+    else
+        null;
+
+    if (h4_bo) |b| out.h4_close_above_prior_high = b.close_above;
+
+    const d1_supportive = if (out.daily) |d1| d1.regime != .trend_down and d1.close_above_sma20 else false;
+    const h4_supportive = if (out.h4) |h4| h4.regime != .trend_down and h4.close_above_sma20 else false;
+
+    const d1_turned_up = d1_supportive and hadPriorDownState(d1_completed, TREND_SLOPE_PCT_1D);
+    const h4_turned_up = h4_supportive and hadPriorDownState(h4_completed, TREND_SLOPE_PCT_4H);
+
+    const h4_prior_ev: ?BarRegimeEvidence = if (h4_completed.len > 1)
+        barRegimeEvidence(h4_completed[1..], TREND_SLOPE_PCT_4H)
+    else
+        null;
+    const breakout_confirmed = if (h4_bo) |b|
+        b.close_above and (if (h4_prior_ev) |prev| prev.regime != .trend_up else false)
+    else
+        false;
+
+    if (out.daily == null and out.h4 == null) {
+        out.reversal_status = .unavailable;
+    } else if (d1_turned_up or h4_turned_up or breakout_confirmed) {
+        out.reversal_status = .confirmed;
+    } else {
+        const structure_supportive = if (out.daily != null and out.h4 != null)
+            d1_supportive and h4_supportive
+        else
+            d1_supportive or h4_supportive;
+        out.reversal_status = if (structure_supportive) .continuation else .unconfirmed;
+    }
+
+    if (h4_bo) |b| {
+        out.consolidation_timeframe = "4H";
+        out.range_high = b.prior_high;
+        out.range_low = b.prior_low;
+        out.last_close = h4_completed[0].close.toF64Lossy();
+        out.consolidation_status = if (b.close_above)
+            .breakout_up
+        else if (b.close_below)
+            .breakout_down
+        else
+            .inside_range;
+    } else if (d1_bo) |b| {
+        out.consolidation_timeframe = "1D";
+        out.range_high = b.prior_high;
+        out.range_low = b.prior_low;
+        out.last_close = d1_completed[0].close.toF64Lossy();
+        out.consolidation_status = if (b.close_above)
+            .breakout_up
+        else if (b.close_below)
+            .breakout_down
+        else
+            .inside_range;
+    } else {
+        out.consolidation_status = .unavailable;
+    }
+
+    return out;
+}
+
+pub fn formatFlatReentrySignals(buf: []u8, sig: FlatReentrySignals) error{BufferTooSmall}![]const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    writeFlatReentrySignals(&w, sig) catch return error.BufferTooSmall;
+    return w.buffered();
+}
+
+pub fn writeFlatReentrySignals(w: *std.Io.Writer, sig: FlatReentrySignals) !void {
+    try w.print("{{\"basis\":\"completed_bars_only\",\"reversal\":{{\"status\":\"{s}\"", .{sig.reversal_status.text()});
+    if (sig.daily) |d1| {
+        try w.print(
+            ",\"1D_regime\":\"{s}\",\"1D_close\":{d:.1},\"1D_sma20\":{d:.1},\"1D_close_above_sma20\":{}",
+            .{ d1.regime.text(), d1.close, d1.sma20, d1.close_above_sma20 },
+        );
+    } else {
+        try w.writeAll(",\"1D_regime\":null,\"1D_close\":null,\"1D_sma20\":null,\"1D_close_above_sma20\":null");
+    }
+    if (sig.h4) |h4| {
+        try w.print(
+            ",\"4H_regime\":\"{s}\",\"4H_close\":{d:.1},\"4H_sma20\":{d:.1},\"4H_close_above_sma20\":{}",
+            .{ h4.regime.text(), h4.close, h4.sma20, h4.close_above_sma20 },
+        );
+    } else {
+        try w.writeAll(",\"4H_regime\":null,\"4H_close\":null,\"4H_sma20\":null,\"4H_close_above_sma20\":null");
+    }
+    if (sig.h4_close_above_prior_high) |above| {
+        try w.print(",\"4H_close_above_prior_high\":{}", .{above});
+    } else {
+        try w.writeAll(",\"4H_close_above_prior_high\":null");
+    }
+    try w.print("}},\"consolidation_end\":{{\"status\":\"{s}\"", .{sig.consolidation_status.text()});
+    if (sig.consolidation_timeframe) |tf| {
+        try w.print(",\"timeframe\":\"{s}\"", .{tf});
+    } else {
+        try w.writeAll(",\"timeframe\":null");
+    }
+    if (sig.range_high) |rh| {
+        try w.print(",\"range_high\":{d:.1}", .{rh});
+    } else {
+        try w.writeAll(",\"range_high\":null");
+    }
+    if (sig.range_low) |rl| {
+        try w.print(",\"range_low\":{d:.1}", .{rl});
+    } else {
+        try w.writeAll(",\"range_low\":null");
+    }
+    if (sig.last_close) |lc| {
+        try w.print(",\"last_close\":{d:.1}", .{lc});
+    } else {
+        try w.writeAll(",\"last_close\":null");
+    }
+    try w.writeAll("}}");
+}
+
 /// Last completed daily close versus the 50-bar SMA, from newest-first candles.
 /// The forming bar is skipped and any unconfirmed/legacy row ends the run, so
 /// an unproven series yields an unknown trend (fail-closed for macro sells).
@@ -983,4 +1207,109 @@ test "on-demand range distinguishes current-inclusive range from prior breakout 
     w = .fixed(&buf);
     try testing.expectError(error.InsufficientData, compute(&w, .{ .kind = .range, .bar = "1H", .period = 20 }, &candles));
     try testing.expectEqual(@as(usize, 0), w.buffered().len);
+}
+
+test "flat_reentry_signals classifies confirmed, continuation, unconfirmed, unavailable, and range states" {
+    // 1. Missing / insufficient data => unavailable everywhere.
+    const empty_sig = computeFlatReentrySignals(&.{}, &.{});
+    try testing.expectEqual(ReversalStatus.unavailable, empty_sig.reversal_status);
+    try testing.expectEqual(ConsolidationEndStatus.unavailable, empty_sig.consolidation_status);
+    var json_buf: [768]u8 = undefined;
+    const empty_json = try formatFlatReentrySignals(&json_buf, empty_sig);
+    var parsed_empty = try std.json.parseFromSlice(std.json.Value, testing.allocator, empty_json, .{});
+    defer parsed_empty.deinit();
+    try testing.expectEqualStrings("unavailable", parsed_empty.value.object.get("reversal").?.object.get("status").?.string);
+    try testing.expectEqualStrings("unavailable", parsed_empty.value.object.get("consolidation_end").?.object.get("status").?.string);
+
+    // 2. Clear downtrend on both 1D and 4H (newest-first): reversal unconfirmed, breakout_down.
+    var down: [30]Candle = undefined;
+    for (0..30) |i| {
+        // oldest (index 29) = 100000, newest (index 0) = 71000
+        const px = 71000.0 + @as(f64, @floatFromInt(i)) * 1000.0;
+        down[i] = mkCandle(px, px + 100, px - 100, px);
+    }
+    const down_sig = computeFlatReentrySignals(&down, &down);
+    try testing.expectEqual(ReversalStatus.unconfirmed, down_sig.reversal_status);
+    try testing.expectEqual(Regime.trend_down, down_sig.daily.?.regime);
+    try testing.expectEqual(Regime.trend_down, down_sig.h4.?.regime);
+    try testing.expectEqual(ConsolidationEndStatus.breakout_down, down_sig.consolidation_status);
+
+    // 3. Consolidation range with latest completed close inside range => unconfirmed + inside_range.
+    // Forming bar spikes above range high, but must be ignored (completed bars only).
+    var range_bars: [30]Candle = undefined;
+    for (1..30) |i| {
+        const px = 65000.0;
+        range_bars[i] = mkCandle(px, 66000, 64000, px);
+    }
+    range_bars[0] = mkCandle(65000, 72000, 64500, 71000);
+    range_bars[0].confirmed = false; // forming bar must NOT trigger breakout_up or reversal
+    const inside_sig = computeFlatReentrySignals(&range_bars, &range_bars);
+    try testing.expectEqual(ReversalStatus.unconfirmed, inside_sig.reversal_status);
+    try testing.expectEqual(ConsolidationEndStatus.inside_range, inside_sig.consolidation_status);
+    try testing.expectApproxEqAbs(@as(f64, 66000.0), inside_sig.range_high.?, 0.1);
+    try testing.expectApproxEqAbs(@as(f64, 64000.0), inside_sig.range_low.?, 0.1);
+    try testing.expectApproxEqAbs(@as(f64, 65000.0), inside_sig.last_close.?, 0.1);
+
+    // 4. Branch (b): Completed 4H bar closes above prior 20-bar range high after non-trend_up
+    // prior window => reversal confirmed + breakout_up, even while lagging 1D is still trend_down.
+    var h4_break = range_bars;
+    h4_break[0] = mkCandle(65500, 67500, 65400, 67000);
+    h4_break[0].confirmed = true;
+    const bo_sig = computeFlatReentrySignals(&down, &h4_break);
+    try testing.expectEqual(ReversalStatus.confirmed, bo_sig.reversal_status);
+    try testing.expectEqual(ConsolidationEndStatus.breakout_up, bo_sig.consolidation_status);
+    try testing.expect(bo_sig.h4_close_above_prior_high.?);
+    try testing.expectEqualStrings("4H", bo_sig.consolidation_timeframe.?);
+
+    // 5. Branch (a): Real turn on completed bars — bar SLOPE_LOOKBACK ago closed below SMA20
+    // (and earlier window was trend_down), newest completed bar is not trend_down and closes
+    // above SMA20, while still inside the prior 20-bar range => reversal confirmed (via turn, not breakout).
+    var turn: [35]Candle = undefined;
+    // Oldest 30 bars (indices 34..5) decline from 89000 down to 60000; index 5 is 60000 < SMA20(69500).
+    for (5..35) |i| {
+        const px = 60000.0 + @as(f64, @floatFromInt(i - 5)) * 1000.0;
+        turn[i] = mkCandle(px, px + 100, px - 100, px);
+    }
+    // Newest 5 bars (indices 4..0) rally back above SMA20 (~66675) while staying below prior 20-bar high (75100).
+    const rally = [_]f64{ 69000, 67500, 66000, 64000, 62000 };
+    for (rally, 0..) |px, i| {
+        turn[i] = mkCandle(px, px + 100, px - 100, px);
+    }
+    const turn_sig = computeFlatReentrySignals(&down, &turn);
+    try testing.expectEqual(ReversalStatus.confirmed, turn_sig.reversal_status);
+    try testing.expectEqual(ConsolidationEndStatus.inside_range, turn_sig.consolidation_status);
+    try testing.expect(!turn_sig.h4_close_above_prior_high.?);
+    try testing.expect(turn_sig.h4.?.close_above_sma20);
+    try testing.expect(turn_sig.h4.?.regime != .trend_down);
+
+    // 1D turn alone also confirms reversal even when 4H is flat inside range.
+    const d1_turn_sig = computeFlatReentrySignals(&turn, &range_bars);
+    try testing.expectEqual(ReversalStatus.confirmed, d1_turn_sig.reversal_status);
+    try testing.expectEqual(ConsolidationEndStatus.inside_range, d1_turn_sig.consolidation_status);
+
+    // 6. Ongoing uptrend on both 1D & 4H (no prior down state, prior 4H window already trend_up):
+    // supportive structure without a reversal => continuation (NOT confirmed).
+    var up: [30]Candle = undefined;
+    for (0..30) |i| {
+        // oldest (index 29) = 60000, newest (index 0) = 89000
+        const px = 89000.0 - @as(f64, @floatFromInt(i)) * 1000.0;
+        up[i] = mkCandle(px, px + 100, px - 100, px);
+    }
+    const up_sig = computeFlatReentrySignals(&up, &up);
+    try testing.expectEqual(ReversalStatus.continuation, up_sig.reversal_status);
+    try testing.expectEqual(Regime.trend_up, up_sig.daily.?.regime);
+    try testing.expectEqual(Regime.trend_up, up_sig.h4.?.regime);
+    try testing.expect(up_sig.daily.?.close_above_sma20);
+    try testing.expectEqual(ConsolidationEndStatus.breakout_up, up_sig.consolidation_status);
+
+    const up_json = try formatFlatReentrySignals(&json_buf, up_sig);
+    var parsed_up = try std.json.parseFromSlice(std.json.Value, testing.allocator, up_json, .{});
+    defer parsed_up.deinit();
+    try testing.expectEqualStrings("continuation", parsed_up.value.object.get("reversal").?.object.get("status").?.string);
+    try testing.expectEqualStrings("breakout_up", parsed_up.value.object.get("consolidation_end").?.object.get("status").?.string);
+
+    const turn_json = try formatFlatReentrySignals(&json_buf, turn_sig);
+    var parsed_turn = try std.json.parseFromSlice(std.json.Value, testing.allocator, turn_json, .{});
+    defer parsed_turn.deinit();
+    try testing.expectEqualStrings("confirmed", parsed_turn.value.object.get("reversal").?.object.get("status").?.string);
 }

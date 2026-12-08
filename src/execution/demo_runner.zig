@@ -63,7 +63,16 @@ pub const Intent = enum {
     emergency_exit,
 };
 
+pub const AgentPolicy = struct {
+    cycle_id: i64 = 1,
+    version_id: i64,
+    stress: @import("../risk/admission.zig").StressParams,
+};
+
 pub const Options = struct {
+    /// Null only for operator paths. Every autonomous leg uses its decision's
+    /// stress model and refuses to send if that parameter version was retired.
+    agent_policy: ?AgentPolicy = null,
     /// Target weight the caller originally requested; later legs are
     /// re-admitted against it on fresh snapshots. Defaults to the admitted weight.
     requested_weight: ?Decimal = null,
@@ -512,7 +521,13 @@ pub fn tryDemoExecute(
         } else {
             // Even the first leg needs a locally derived proof, not a trusted
             // APPROVE string. Never exceed the caller's already-clamped ceiling.
-            const adm = gate.shadowAdmit(snap, snap.version, Decimal.min(requested, admitted_weight), cfg, nowMs());
+            const ceiling = Decimal.min(requested, admitted_weight);
+            const adm = if (opts.agent_policy) |policy| blk: {
+                if (snap.cycle_id != policy.cycle_id) return if (any_fill) "partial_stale_cycle" else "stale_cycle";
+                const active = db.queryInt("SELECT id FROM param_versions WHERE status = 'active'") catch null;
+                if (active == null or active.? != policy.version_id) return if (any_fill) "partial_params_changed" else "params_changed";
+                break :blk gate.shadowAdmitWith(snap, snap.version, ceiling, cfg, policy.stress, nowMs());
+            } else gate.shadowAdmit(snap, snap.version, ceiling, cfg, nowMs());
             leg_admission = adm;
             if (!std.mem.eql(u8, adm.verdict_txt, "APPROVE") and !std.mem.eql(u8, adm.verdict_txt, "REDUCE")) {
                 var pbuf: [200]u8 = undefined;
@@ -588,7 +603,7 @@ pub fn tryDemoExecute(
             prefer_limit,
             order_policy.urgency,
             order_policy.max_wait_ms,
-            .{ .snapshot = snap, .intent = opts.intent, .admission = leg_admission, .weight = weight, .sell_cap = sell_cap },
+            .{ .snapshot = snap, .intent = opts.intent, .admission = leg_admission, .agent_policy = opts.agent_policy, .weight = weight, .sell_cap = sell_cap },
         );
         last_note = leg.note;
 
@@ -644,6 +659,7 @@ const LegProof = struct {
     snapshot: state.PortfolioState,
     intent: Intent,
     admission: ?gate.ShadowAdmission,
+    agent_policy: ?AgentPolicy,
     weight: Decimal,
     sell_cap: ?Decimal,
 };
@@ -655,9 +671,12 @@ fn persistIntent(ctx: *const Ctx, ref: OrderRef, proof: LegProof) storage.DbErro
         .decision_id = ref.decision_id,
         .clOrdId = ref.cl_id,
         .snapshot_version = proof.snapshot.version,
+        .strategy_cycle_id = proof.snapshot.cycle_id,
         .intent = @tagName(proof.intent),
         .decimal_scale = 8,
         .admitted_weight_raw = proof.weight.raw,
+        .param_version = if (proof.agent_policy) |p| @as(?i64, p.version_id) else null,
+        .recovery_budget = if (proof.admission) |a| a.recovery_budget else false,
         .stress_equity_raw = if (proof.admission) |a| @as(?i128, a.stress_equity.raw) else null,
         .floor_raw = if (proof.admission) |a| @as(?i128, a.floor.raw) else null,
         .cash_raw = proof.snapshot.cash_usdt.raw,
@@ -777,7 +796,7 @@ fn placeLeg(
     };
     ctx.setLedger(true);
     const latest = ctx.engine.snapshot();
-    if (ctx.aborted() or latest.risk_mode == .halted or
+    if (ctx.aborted() or latest.cycle_id != proof.snapshot.cycle_id or latest.risk_mode == .halted or
         (proof.intent != .emergency_exit and latest.risk_mode == .flattening) or
         (po.side == .buy and (!latest.accounting_ok or latest.risk_mode != .normal)))
     {

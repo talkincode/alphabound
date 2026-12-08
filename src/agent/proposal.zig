@@ -34,6 +34,32 @@ pub const OrderPolicyType = enum {
 
 pub const MAX_LIST_ITEMS = 16;
 pub const MAX_STRING_LEN = 512;
+pub const MAX_OPERATOR_HINT_EVALS = 3;
+pub const MAX_HINT_EVAL_ID_LEN = 80;
+pub const MAX_HINT_EVAL_REASON_LEN = 200;
+
+pub const HintAdoption = enum {
+    adopted,
+    partial,
+    rejected,
+
+    pub fn fromString(s: []const u8) ?HintAdoption {
+        if (std.mem.eql(u8, s, "adopted")) return .adopted;
+        if (std.mem.eql(u8, s, "partial")) return .partial;
+        if (std.mem.eql(u8, s, "rejected")) return .rejected;
+        return null;
+    }
+
+    pub fn text(self: HintAdoption) []const u8 {
+        return @tagName(self);
+    }
+};
+
+pub const OperatorHintEval = struct {
+    id: []const u8,
+    adopted: HintAdoption,
+    reason: []const u8,
+};
 
 pub const Proposal = struct {
     decision_id: []const u8,
@@ -53,6 +79,9 @@ pub const Proposal = struct {
     /// Required on HOLD when `add_eval_required` is true: why keep cash?
     /// Both evaluations can be required on the same HOLD.
     add_eval: ?AddEval = null,
+    /// Optional audit report of how the agent weighed active operator hints.
+    /// Malformed entries are dropped and never affect proposal validity or sizing.
+    operator_hint_eval: []OperatorHintEval = &.{},
 
     arena: std.heap.ArenaAllocator,
 
@@ -206,6 +235,8 @@ pub fn parse(gpa: std.mem.Allocator, raw: []const u8) ValidationError!Proposal {
         add_eval = .{ .verdict = verdict, .reason = try dupString(a, reason) };
     }
 
+    const operator_hint_eval = parseOperatorHintEvals(a, obj);
+
     return .{
         .decision_id = decision_id,
         .snapshot_version = snapshot_version,
@@ -218,6 +249,7 @@ pub fn parse(gpa: std.mem.Allocator, raw: []const u8) ValidationError!Proposal {
         .review_after = review_after,
         .reduce_eval = reduce_eval,
         .add_eval = add_eval,
+        .operator_hint_eval = operator_hint_eval,
         .arena = arena,
     };
 }
@@ -297,6 +329,53 @@ fn getStringList(a: std.mem.Allocator, obj: std.json.ObjectMap, key: []const u8)
 
 fn dupString(a: std.mem.Allocator, s: []const u8) ValidationError![]const u8 {
     return a.dupe(u8, s) catch return error.OutOfMemory;
+}
+
+fn utf8SafePrefix(s: []const u8, max_bytes: usize) []const u8 {
+    if (s.len <= max_bytes) return s;
+    var end = max_bytes;
+    while (end > 0 and (s[end] & 0xC0) == 0x80) : (end -= 1) {}
+    return s[0..end];
+}
+
+/// Fault-tolerant parser for optional `operator_hint_eval`. Drops invalid
+/// entries, caps at 3 items with bounded strings, and never fails a proposal.
+fn parseOperatorHintEvals(a: std.mem.Allocator, obj: std.json.ObjectMap) []OperatorHintEval {
+    const v = obj.get("operator_hint_eval") orelse return &.{};
+    if (v != .array) return &.{};
+    var tmp: [MAX_OPERATOR_HINT_EVALS]OperatorHintEval = undefined;
+    var n: usize = 0;
+    for (v.array.items) |item| {
+        if (n >= MAX_OPERATOR_HINT_EVALS) break;
+        if (item != .object) continue;
+        const eobj = item.object;
+        const id_v = eobj.get("id") orelse continue;
+        if (id_v != .string or id_v.string.len == 0 or id_v.string.len > MAX_HINT_EVAL_ID_LEN) continue;
+        const adopted_v = eobj.get("adopted") orelse continue;
+        if (adopted_v != .string) continue;
+        const adopted = HintAdoption.fromString(adopted_v.string) orelse continue;
+        var reason_s: []const u8 = "";
+        if (eobj.get("reason")) |rv| {
+            if (rv != .string) continue;
+            reason_s = utf8SafePrefix(rv.string, MAX_HINT_EVAL_REASON_LEN);
+        }
+        var dup = false;
+        for (tmp[0..n]) |prev| {
+            if (std.mem.eql(u8, prev.id, id_v.string)) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+        const id_copy = a.dupe(u8, id_v.string) catch break;
+        const reason_copy = a.dupe(u8, reason_s) catch break;
+        tmp[n] = .{ .id = id_copy, .adopted = adopted, .reason = reason_copy };
+        n += 1;
+    }
+    if (n == 0) return &.{};
+    const out = a.alloc(OperatorHintEval, n) catch return &.{};
+    @memcpy(out, tmp[0..n]);
+    return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -584,4 +663,65 @@ test "mixed allocation HOLD requires both reviews but stay and keep never force 
     defer reb.deinit();
     try enforceAddEval(&reb, required.add_eval_required);
     try enforceReduceEval(&reb, required.reduce_eval_required);
+}
+
+test "operator_hint_eval is optional, bounded to 3, drops bad items, and never invalidates a proposal" {
+    const gpa = testing.allocator;
+
+    // Valid items, including partial/adopted/rejected, plus 4th item dropped.
+    const with_evals =
+        \\{"decision_id":"dec_op_1","snapshot_version":10,"action":"REBALANCE",
+        \\ "target":{"type":"portfolio_weight","btc":0.35},
+        \\ "order_policy":{"type":"LIMIT_OR_MARKET","urgency":0.2,"max_wait_ms":60000},
+        \\ "confidence":0.65,"thesis":["4H breakout"],"invalid_if":["4H close < 64000"],
+        \\ "operator_hint_eval":[
+        \\   {"id":"intel_op_1","adopted":"adopted","reason":"matches 4H breakout"},
+        \\   {"id":"intel_op_bad","adopted":"force_buy","reason":"bad enum dropped"},
+        \\   "not-an-object",
+        \\   {"id":"intel_op_2","adopted":"partial","reason":"scaled smaller"},
+        \\   {"id":"intel_op_1","adopted":"rejected","reason":"duplicate id dropped"},
+        \\   {"id":"intel_op_3","adopted":"rejected","reason":"contradicts daily structure"},
+        \\   {"id":"intel_op_4","adopted":"adopted","reason":"exceeds cap of 3"}
+        \\ ]}
+    ;
+    var p = try parse(gpa, with_evals);
+    defer p.deinit();
+    try testing.expectEqual(Action.rebalance, p.action);
+    try testing.expect(p.target_btc_weight.eql(Decimal.parse("0.35") catch unreachable));
+    try testing.expectEqual(@as(usize, 3), p.operator_hint_eval.len);
+    try testing.expectEqualStrings("intel_op_1", p.operator_hint_eval[0].id);
+    try testing.expectEqual(HintAdoption.adopted, p.operator_hint_eval[0].adopted);
+    try testing.expectEqualStrings("matches 4H breakout", p.operator_hint_eval[0].reason);
+    try testing.expectEqualStrings("intel_op_2", p.operator_hint_eval[1].id);
+    try testing.expectEqual(HintAdoption.partial, p.operator_hint_eval[1].adopted);
+    try testing.expectEqualStrings("intel_op_3", p.operator_hint_eval[2].id);
+    try testing.expectEqual(HintAdoption.rejected, p.operator_hint_eval[2].adopted);
+
+    // Completely wrong type for operator_hint_eval never invalidates the proposal.
+    var p_bad_type = try parse(gpa,
+        \\{"decision_id":"dec_op_2","snapshot_version":10,"action":"HOLD",
+        \\ "confidence":0.5,"thesis":["wait"],"invalid_if":[],
+        \\ "operator_hint_eval":"not-an-array"}
+    );
+    defer p_bad_type.deinit();
+    try testing.expectEqual(Action.hold, p_bad_type.action);
+    try testing.expectEqual(@as(usize, 0), p_bad_type.operator_hint_eval.len);
+
+    // Overlong reason is clamped safely without erroring; overlong id is dropped.
+    const long_reason = "x" ** 260;
+    const long_id = "i" ** 90;
+    const raw_bounds = std.fmt.allocPrint(gpa,
+        \\{{"decision_id":"dec_op_3","snapshot_version":10,"action":"HOLD",
+        \\ "confidence":0.5,"thesis":["wait"],"invalid_if":[],
+        \\ "operator_hint_eval":[
+        \\   {{"id":"{s}","adopted":"adopted","reason":"ok"}},
+        \\   {{"id":"intel_op_ok","adopted":"partial","reason":"{s}"}}
+        \\ ]}}
+    , .{ long_id, long_reason }) catch unreachable;
+    defer gpa.free(raw_bounds);
+    var p_bounds = try parse(gpa, raw_bounds);
+    defer p_bounds.deinit();
+    try testing.expectEqual(@as(usize, 1), p_bounds.operator_hint_eval.len);
+    try testing.expectEqualStrings("intel_op_ok", p_bounds.operator_hint_eval[0].id);
+    try testing.expectEqual(@as(usize, MAX_HINT_EVAL_REASON_LEN), p_bounds.operator_hint_eval[0].reason.len);
 }
