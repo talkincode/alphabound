@@ -5,7 +5,13 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { dispatch } from "../src/cli.js";
-import { TOOLS } from "../src/client.js";
+import {
+  TOOLS,
+  buildOperatorHintEnvelope,
+  canonicalIntelString,
+  formatConf3,
+  signIntelCanonical,
+} from "../src/client.js";
 import { readFileSync } from "node:fs";
 
 const TOKEN = "test-env-token-not-for-production";
@@ -119,11 +125,21 @@ async function captureCli(argv, extraEnv = {}) {
       if (extraEnv.DASHBOARD_API_TOKEN == null) delete process.env.DASHBOARD_API_TOKEN;
       else process.env.DASHBOARD_API_TOKEN = extraEnv.DASHBOARD_API_TOKEN;
     }
-    const code = await runCli(argv, {
-      log: (s) => out.push(String(s)),
-      err: (s) => err.push(String(s)),
-    });
-    return { code, out: out.join("\n"), err: err.join("\n") };
+    const prevOpHmac = process.env.ALPHABOUND_OPERATOR_HINT_HMAC;
+    if ("ALPHABOUND_OPERATOR_HINT_HMAC" in extraEnv) {
+      if (extraEnv.ALPHABOUND_OPERATOR_HINT_HMAC == null) delete process.env.ALPHABOUND_OPERATOR_HINT_HMAC;
+      else process.env.ALPHABOUND_OPERATOR_HINT_HMAC = extraEnv.ALPHABOUND_OPERATOR_HINT_HMAC;
+    }
+    try {
+      const code = await runCli(argv, {
+        log: (s) => out.push(String(s)),
+        err: (s) => err.push(String(s)),
+      });
+      return { code, out: out.join("\n"), err: err.join("\n") };
+    } finally {
+      if (prevOpHmac == null) delete process.env.ALPHABOUND_OPERATOR_HINT_HMAC;
+      else process.env.ALPHABOUND_OPERATOR_HINT_HMAC = prevOpHmac;
+    }
   } finally {
     if (prevBase == null) delete process.env.ALPHABOUND_API_BASE;
     else process.env.ALPHABOUND_API_BASE = prevBase;
@@ -524,5 +540,141 @@ describe("CLI HTTP + env token", () => {
       assert.equal(r.code, 0, t.name + " " + r.err);
       JSON.parse(r.out);
     }
+  });
+
+  it("advertises submit_operator_hint as reasoning-only, non-trading write", () => {
+    const tool = TOOLS.find((t) => t.name === "submit_operator_hint");
+    assert.ok(tool);
+    assert.equal(tool.method, "POST");
+    assert.equal(tool.path, "/api/v1/intel");
+    assert.match(tool.description, /reasoning/i);
+    assert.match(tool.description, /not a trading\/control write/i);
+    assert.equal(/place_order|flatten|resume/.test(tool.path), false);
+    assert.deepEqual(tool.inputSchema.required, ["headline", "body", "direction", "confidence"]);
+    assert.equal(tool.inputSchema.properties.ttl_hours.maximum, 72);
+    assert.equal(tool.inputSchema.properties.ttl_hours.default, 24);
+  });
+
+  it("builds operator_hint canonical string matching Zig protocol and signs with ALPHABOUND_OPERATOR_HINT_HMAC", () => {
+    const key = "test-operator-hint-key-32bytes!";
+    const nowMs = 1700000000000;
+    const nonce = "fedcba9876543210fedcba9876543210";
+    const id = "intel_op_1700000000000abcd1234";
+    const env = buildOperatorHintEnvelope(
+      {
+        headline: "Prefer patience until 4H breakout",
+        body: "Wait for completed bar confirmation.",
+        direction: "neutral",
+        confidence: 0.75,
+      },
+      { operatorHintHmac: key, nowMs, nonce, id },
+    );
+    assert.equal(env.schema, "alphabound.intel.v1");
+    assert.equal(env.kind, "operator_hint");
+    assert.equal(env.instrument, "BTC-USDT");
+    assert.equal(env.source_id, "operator.mcp");
+    assert.equal(env.as_of_ms, nowMs);
+    assert.equal(env.expires_ms, nowMs + 24 * 3_600_000);
+    assert.deepEqual(env.claims, [{ text: "Prefer patience until 4H breakout", polarity: "neutral" }]);
+    assert.equal(formatConf3(0.62), "0.620");
+    assert.equal(formatConf3(1), "1.000");
+    assert.equal(formatConf3(0), "0.000");
+
+    const expectedCanonical = `v1|${id}|operator.mcp|operator_hint|BTC-USDT|Prefer patience until 4H breakout|Wait for completed bar confirmation.|0.750|${nowMs}|${nowMs + 24 * 3_600_000}|${nonce}`;
+    assert.equal(canonicalIntelString(env), expectedCanonical);
+    assert.equal(env.signature, signIntelCanonical(key, expectedCanonical));
+    assert.equal(env.signature, "ec825014d53ab11bf3f431aa82f2fd6118f6c392bae0708f3b1ac8dc41c51cae");
+    assert.match(env.signature, /^[0-9a-f]{64}$/);
+  });
+
+  it("rejects TTL > 72, invalid TTL, and missing/short ALPHABOUND_OPERATOR_HINT_HMAC client-side", () => {
+    const key = "test-operator-hint-key-32bytes!";
+    const base = {
+      headline: "Desk expects chop near resistance",
+      body: "Avoid chasing wicks inside range.",
+      direction: "bear",
+      confidence: 0.6,
+    };
+    assert.throws(
+      () => buildOperatorHintEnvelope({ ...base, ttl_hours: 73 }, { operatorHintHmac: key }),
+      /ttl_hours.*1 and 72/,
+    );
+    assert.throws(
+      () => buildOperatorHintEnvelope({ ...base, ttl_hours: 0 }, { operatorHintHmac: key }),
+      /ttl_hours.*1 and 72/,
+    );
+    assert.throws(
+      () => buildOperatorHintEnvelope({ ...base, ttl_hours: 12.5 }, { operatorHintHmac: key }),
+      /ttl_hours.*1 and 72/,
+    );
+    assert.throws(
+      () => buildOperatorHintEnvelope(base, { operatorHintHmac: "" }),
+      /ALPHABOUND_OPERATOR_HINT_HMAC/,
+    );
+    assert.throws(
+      () => buildOperatorHintEnvelope(base, { operatorHintHmac: "too-short" }),
+      /ALPHABOUND_OPERATOR_HINT_HMAC/,
+    );
+    const maxEnv = buildOperatorHintEnvelope({ ...base, ttl_hours: 72 }, { operatorHintHmac: key, nowMs: 1000 });
+    assert.equal(maxEnv.expires_ms, 1000 + 72 * 3_600_000);
+  });
+
+  it("POSTs signed operator_hint via CLI without leaking key or signature", async () => {
+    const opKey = "test-operator-hint-key-32bytes!";
+    const r = await captureCli(
+      [
+        "submit_operator_hint",
+        "--json",
+        JSON.stringify({
+          headline: "Constructive if 4H closes above range",
+          body: "Wait for completed 4H bar confirmation before re-entering.",
+          direction: "bull",
+          confidence: 0.65,
+          ttl_hours: 48,
+        }),
+      ],
+      {
+        ALPHABOUND_API_BASE: mock.base,
+        ALPHABOUND_API_TOKEN: TOKEN,
+        ALPHABOUND_OPERATOR_HINT_HMAC: opKey,
+      },
+    );
+    assert.equal(r.code, 0, r.err);
+    const sent = mock.posts.at(-1);
+    assert.equal(sent.kind, "operator_hint");
+    assert.equal(sent.source_id, "operator.mcp");
+    assert.equal(sent.instrument, "BTC-USDT");
+    assert.match(sent.id, /^intel_op_\d+[0-9a-f]{8}$/);
+    assert.match(sent.nonce, /^[0-9a-f]{32}$/);
+    assert.match(sent.signature, /^[0-9a-f]{64}$/);
+    assert.equal(sent.expires_ms - sent.as_of_ms, 48 * 3_600_000);
+    // Neither key nor signature appears in CLI output.
+    assert.equal(r.out.includes(opKey), false);
+    assert.equal(r.out.includes(sent.signature), false);
+    assert.equal(r.err.includes(opKey), false);
+    assert.equal(r.err.includes(sent.signature), false);
+
+    // Missing key fails closed client-side before POST.
+    const countBefore = mock.posts.length;
+    const missing = await captureCli(
+      [
+        "submit_operator_hint",
+        "--json",
+        JSON.stringify({
+          headline: "Constructive if 4H closes above range",
+          body: "Wait for completed 4H bar confirmation.",
+          direction: "bull",
+          confidence: 0.65,
+        }),
+      ],
+      {
+        ALPHABOUND_API_BASE: mock.base,
+        ALPHABOUND_API_TOKEN: TOKEN,
+        ALPHABOUND_OPERATOR_HINT_HMAC: null,
+      },
+    );
+    assert.equal(missing.code, 1);
+    assert.match(missing.err, /ALPHABOUND_OPERATOR_HINT_HMAC/);
+    assert.equal(mock.posts.length, countBefore);
   });
 });

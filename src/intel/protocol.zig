@@ -40,7 +40,22 @@ pub const dedup_hex_len = 64;
 pub const min_hmac_key = 16;
 pub const clock_skew_ms: i64 = 5 * 60 * 1000;
 pub const context_limit: usize = 8;
+pub const operator_hint_context_limit: usize = 3;
+pub const operator_hint_label = "operator_directional_suggestion_reference_only";
 pub const default_source_trust_milles: u16 = 1000;
+
+pub const Keys = struct {
+    collector: []const u8 = "",
+    operator_hint: []const u8 = "",
+
+    pub fn anyConfigured(self: Keys) bool {
+        return self.collector.len >= min_hmac_key or self.operator_hint.len >= min_hmac_key;
+    }
+
+    pub fn forKind(self: Keys, kind: Kind) []const u8 {
+        return if (kind == .operator_hint) self.operator_hint else self.collector;
+    }
+};
 
 pub const Kind = enum {
     macro,
@@ -49,6 +64,7 @@ pub const Kind = enum {
     regulatory,
     narrative,
     onchain,
+    operator_hint,
 
     pub fn fromString(s: []const u8) ?Kind {
         if (std.mem.eql(u8, s, "macro")) return .macro;
@@ -57,6 +73,7 @@ pub const Kind = enum {
         if (std.mem.eql(u8, s, "regulatory")) return .regulatory;
         if (std.mem.eql(u8, s, "narrative")) return .narrative;
         if (std.mem.eql(u8, s, "onchain")) return .onchain;
+        if (std.mem.eql(u8, s, "operator_hint")) return .operator_hint;
         return null;
     }
 
@@ -68,6 +85,7 @@ pub const Kind = enum {
             .regulatory => "regulatory",
             .narrative => "narrative",
             .onchain => "onchain",
+            .operator_hint => "operator_hint",
         };
     }
 
@@ -79,6 +97,7 @@ pub const Kind = enum {
             .onchain => 24 * hour_ms,
             .macro => 7 * day_ms,
             .regulatory => 7 * day_ms,
+            .operator_hint => 24 * hour_ms,
         };
     }
 
@@ -90,6 +109,7 @@ pub const Kind = enum {
             .onchain => 72 * hour_ms,
             .macro => 14 * day_ms,
             .regulatory => 30 * day_ms,
+            .operator_hint => 72 * hour_ms,
         };
     }
 };
@@ -267,8 +287,16 @@ pub fn expired(now_ms: i64, expires_ms: i64) bool {
     return now_ms >= expires_ms;
 }
 
+pub fn activeHint(now_ms: i64, as_of_ms: i64, expires_ms: i64) bool {
+    return as_of_ms <= now_ms and now_ms < expires_ms;
+}
+
 pub fn parse(gpa: std.mem.Allocator, hmac_key: []const u8, now_ms: i64, raw: []const u8, out: *Item) Error!void {
-    if (hmac_key.len < min_hmac_key) return error.NoKey;
+    return parseWithKeys(gpa, .{ .collector = hmac_key }, now_ms, raw, out);
+}
+
+pub fn parseWithKeys(gpa: std.mem.Allocator, keys: Keys, now_ms: i64, raw: []const u8, out: *Item) Error!void {
+    if (!keys.anyConfigured()) return error.NoKey;
     var parsed = std.json.parseFromSlice(std.json.Value, gpa, raw, .{
         .max_value_len = 8 * 1024,
     }) catch return error.MalformedJson;
@@ -285,6 +313,9 @@ pub fn parse(gpa: std.mem.Allocator, hmac_key: []const u8, now_ms: i64, raw: []c
     if (!validSource(source_s)) return error.BadSource;
     const kind_s = try getString(obj, "kind");
     const kind = Kind.fromString(kind_s) orelse return error.BadKind;
+    const hmac_key = keys.forKind(kind);
+    if (hmac_key.len < min_hmac_key) return error.NoKey;
+    if (kind == .operator_hint and !std.mem.startsWith(u8, source_s, "operator")) return error.BadSource;
     const inst_s = try getString(obj, "instrument");
     if (!validInstrument(inst_s)) return error.BadInstrument;
 
@@ -429,6 +460,26 @@ fn scoreParts(score: i64) struct { whole: u64, frac: u64 } {
     return .{ .whole = s / 1000, .frac = s % 1000 };
 }
 
+pub fn writeOperatorHintContextObject(w: *std.Io.Writer, item: *const Item) !void {
+    const conf = formatConf3(item.conf_milles);
+    try w.writeAll("{\"id\":\"");
+    try writeJsonString(w, item.id());
+    try w.print("\",\"label\":\"{s}\",\"headline\":\"", .{operator_hint_label});
+    try writeJsonString(w, item.headline());
+    try w.writeAll("\",\"body\":\"");
+    try writeJsonString(w, item.body());
+    try w.writeAll("\",\"claims\":");
+    try w.writeAll(item.claimsJson());
+    try w.print(
+        ",\"confidence\":\"{s}\",\"as_of_ms\":{d},\"expires_ms\":{d}}}",
+        .{
+            conf[0..],
+            item.as_of_ms,
+            item.expires_ms,
+        },
+    );
+}
+
 pub fn writeContextObject(w: *std.Io.Writer, item: *const Item, score: i64, grade: Grade) !void {
     const conf = formatConf3(item.conf_milles);
     try w.writeAll("{\"id\":\"");
@@ -504,6 +555,7 @@ pub const Ranked = struct {
 pub fn rank(items: []const Item, now_ms: i64, trust_milles: u16, out: []Ranked) []Ranked {
     var n: usize = 0;
     for (items) |*it| {
+        if (it.kind == .operator_hint) continue;
         if (expired(now_ms, it.expires_ms)) continue;
         const fresh = freshnessMilles(now_ms, it.as_of_ms, it.expires_ms);
         const score = scoreMilles(trust_milles, it.conf_milles, fresh);
@@ -827,6 +879,7 @@ fn writeJsonString(w: *std.Io.Writer, s: []const u8) !void {
 const testing = std.testing;
 
 pub const test_hmac_key = "test-intel-hmac-key-32bytes!!!!";
+pub const test_operator_hint_hmac_key = "test-operator-hint-key-32bytes!";
 
 fn sampleItem(as_of: i64) Item {
     var item = Item{
@@ -990,4 +1043,194 @@ test "html and control chars are rejected in checkText" {
     try testing.expectError(error.ForbiddenHtml, checkText("<script>"));
     try testing.expectError(error.ControlChars, checkText("bad\nline"));
     try checkText("ETF inflows continued");
+}
+
+fn sampleOperatorHint(as_of: i64, ttl_ms: i64) Item {
+    var item = Item{
+        .kind = .operator_hint,
+        .conf_milles = 750,
+        .as_of_ms = as_of,
+        .expires_ms = as_of + ttl_ms,
+    };
+    copyBuf(&item.id_buf, &item.id_len, "intel_op_test_01");
+    copyBuf(&item.source_buf, &item.source_len, "operator.mcp");
+    copyBuf(&item.instrument_buf, &item.instrument_len, "BTC-USDT");
+    copyBuf(&item.headline_buf, &item.headline_len, "Prefer patience until 4H breakout");
+    copyBuf(&item.body_buf, &item.body_len, "Desk notes choppy liquidity; wait for completed bar confirmation.");
+    copyBuf(&item.nonce_buf, &item.nonce_len, "fedcba9876543210fedcba9876543210");
+    copyBuf(&item.claims_json_buf, &item.claims_json_len, "[{\"text\":\"Wait for confirmed breakout\",\"polarity\":\"neutral\"}]");
+    copyBuf(&item.tags_json_buf, &item.tags_json_len, "[]");
+    copyBuf(&item.refs_json_buf, &item.refs_json_len, "[]");
+    computeDedup(&item);
+    return item;
+}
+
+fn envelopeJsonWithKey(gpa: std.mem.Allocator, key: []const u8, item: *Item, include_expires: bool) ![]u8 {
+    try signItem(key, item);
+    const conf = formatConf3(item.conf_milles);
+    if (include_expires) {
+        return std.fmt.allocPrint(
+            gpa,
+            "{{\"schema\":\"{s}\",\"id\":\"{s}\",\"source_id\":\"{s}\",\"kind\":\"{s}\",\"instrument\":\"{s}\",\"headline\":\"{s}\",\"body\":\"{s}\",\"claims\":{s},\"tags\":{s},\"confidence\":{s},\"as_of_ms\":{d},\"expires_ms\":{d},\"nonce\":\"{s}\",\"signature\":\"{s}\"}}",
+            .{
+                schema_id,
+                item.id(),
+                item.sourceId(),
+                item.kind.text(),
+                item.instrument(),
+                item.headline(),
+                item.body(),
+                item.claimsJson(),
+                item.tagsJson(),
+                conf[0..],
+                item.as_of_ms,
+                item.expires_ms,
+                item.nonce(),
+                item.signature(),
+            },
+        );
+    }
+    return std.fmt.allocPrint(
+        gpa,
+        "{{\"schema\":\"{s}\",\"id\":\"{s}\",\"source_id\":\"{s}\",\"kind\":\"{s}\",\"instrument\":\"{s}\",\"headline\":\"{s}\",\"body\":\"{s}\",\"claims\":{s},\"tags\":{s},\"confidence\":{s},\"as_of_ms\":{d},\"nonce\":\"{s}\",\"signature\":\"{s}\"}}",
+        .{
+            schema_id,
+            item.id(),
+            item.sourceId(),
+            item.kind.text(),
+            item.instrument(),
+            item.headline(),
+            item.body(),
+            item.claimsJson(),
+            item.tagsJson(),
+            conf[0..],
+            item.as_of_ms,
+            item.nonce(),
+            item.signature(),
+        },
+    );
+}
+
+test "operator_hint default TTL 24h, max TTL 72h accepted, 72h+1ms rejected" {
+    const now: i64 = 1_700_000_000_000;
+    const keys = Keys{
+        .collector = test_hmac_key,
+        .operator_hint = test_operator_hint_hmac_key,
+    };
+
+    // Omitted expires_ms defaults to 24h.
+    var def_item = sampleOperatorHint(now - 10_000, 24 * hour_ms);
+    const raw_def = try envelopeJsonWithKey(testing.allocator, test_operator_hint_hmac_key, &def_item, false);
+    defer testing.allocator.free(raw_def);
+    var parsed = Item{};
+    try parseWithKeys(testing.allocator, keys, now, raw_def, &parsed);
+    try testing.expectEqual(Kind.operator_hint, parsed.kind);
+    try testing.expectEqual(def_item.as_of_ms + 24 * hour_ms, parsed.expires_ms);
+
+    // Exact 72h accepted.
+    var max_item = sampleOperatorHint(now - 10_000, 72 * hour_ms);
+    const raw_max = try envelopeJsonWithKey(testing.allocator, test_operator_hint_hmac_key, &max_item, true);
+    defer testing.allocator.free(raw_max);
+    try parseWithKeys(testing.allocator, keys, now, raw_max, &parsed);
+    try testing.expectEqual(max_item.as_of_ms + 72 * hour_ms, parsed.expires_ms);
+
+    // 72h + 1ms rejected with TtlTooLong.
+    var over_item = sampleOperatorHint(now - 10_000, 72 * hour_ms + 1);
+    const raw_over = try envelopeJsonWithKey(testing.allocator, test_operator_hint_hmac_key, &over_item, true);
+    defer testing.allocator.free(raw_over);
+    try testing.expectError(error.TtlTooLong, parseWithKeys(testing.allocator, keys, now, raw_over, &parsed));
+}
+
+test "operator_hint key separation and source_id rule" {
+    const now: i64 = 1_700_000_000_000;
+    const both_keys = Keys{
+        .collector = test_hmac_key,
+        .operator_hint = test_operator_hint_hmac_key,
+    };
+    const collector_only = Keys{
+        .collector = test_hmac_key,
+        .operator_hint = "",
+    };
+    var parsed = Item{};
+
+    // Unset operator key -> NoKey for operator_hint, while collector kinds still work.
+    var hint = sampleOperatorHint(now - 10_000, 24 * hour_ms);
+    const raw_hint = try envelopeJsonWithKey(testing.allocator, test_operator_hint_hmac_key, &hint, true);
+    defer testing.allocator.free(raw_hint);
+    try testing.expectError(error.NoKey, parseWithKeys(testing.allocator, collector_only, now, raw_hint, &parsed));
+
+    var macro = sampleItem(now - 10_000);
+    const raw_macro = try envelopeJsonWithKey(testing.allocator, test_hmac_key, &macro, true);
+    defer testing.allocator.free(raw_macro);
+    try parseWithKeys(testing.allocator, collector_only, now, raw_macro, &parsed);
+
+    // operator_hint signed with collector key -> BadSignature.
+    var wrong_hint = sampleOperatorHint(now - 10_000, 24 * hour_ms);
+    const raw_wrong_hint = try envelopeJsonWithKey(testing.allocator, test_hmac_key, &wrong_hint, true);
+    defer testing.allocator.free(raw_wrong_hint);
+    try testing.expectError(error.BadSignature, parseWithKeys(testing.allocator, both_keys, now, raw_wrong_hint, &parsed));
+
+    // non-operator kind signed with operator key -> BadSignature.
+    var wrong_macro = sampleItem(now - 10_000);
+    const raw_wrong_macro = try envelopeJsonWithKey(testing.allocator, test_operator_hint_hmac_key, &wrong_macro, true);
+    defer testing.allocator.free(raw_wrong_macro);
+    try testing.expectError(error.BadSignature, parseWithKeys(testing.allocator, both_keys, now, raw_wrong_macro, &parsed));
+
+    // source_id not starting with "operator" -> BadSource.
+    var bad_src = sampleOperatorHint(now - 10_000, 24 * hour_ms);
+    copyBuf(&bad_src.source_buf, &bad_src.source_len, "collector.macro");
+    const raw_bad_src = try envelopeJsonWithKey(testing.allocator, test_operator_hint_hmac_key, &bad_src, true);
+    defer testing.allocator.free(raw_bad_src);
+    try testing.expectError(error.BadSource, parseWithKeys(testing.allocator, both_keys, now, raw_bad_src, &parsed));
+}
+
+test "operator_hint excluded from ranked external intel and respects active bounds" {
+    const now: i64 = 1_700_000_000_000;
+    const hint = sampleOperatorHint(now - 10_000, 24 * hour_ms);
+    var macro = sampleItem(now - 10_000);
+    macro.conf_milles = 800;
+    macro.expires_ms = now + day_ms;
+    const items = [_]Item{ hint, macro };
+    var ranked_buf: [8]Ranked = undefined;
+    const ranked = rank(&items, now, 1000, &ranked_buf);
+    try testing.expectEqual(@as(usize, 1), ranked.len);
+    try testing.expectEqualStrings(macro.id(), ranked[0].item.id());
+
+    try testing.expect(activeHint(now, hint.as_of_ms, hint.expires_ms));
+    try testing.expect(!activeHint(hint.as_of_ms - 1, hint.as_of_ms, hint.expires_ms));
+    try testing.expect(!activeHint(hint.expires_ms, hint.as_of_ms, hint.expires_ms));
+
+    var out: [2048]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&out);
+    try writeOperatorHintContextObject(&w, &hint);
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, w.buffered(), .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try testing.expectEqualStrings(hint.id(), obj.get("id").?.string);
+    try testing.expectEqualStrings(operator_hint_label, obj.get("label").?.string);
+    try testing.expectEqualStrings(hint.headline(), obj.get("headline").?.string);
+    try testing.expectEqualStrings(hint.body(), obj.get("body").?.string);
+    try testing.expectEqualStrings("0.750", obj.get("confidence").?.string);
+    try testing.expectEqual(hint.as_of_ms, obj.get("as_of_ms").?.integer);
+    try testing.expectEqual(hint.expires_ms, obj.get("expires_ms").?.integer);
+    try testing.expect(obj.get("signature") == null);
+    try testing.expect(obj.get("nonce") == null);
+}
+
+test "operator_hint canonical string and HMAC match MCP cross-language golden vector" {
+    const raw =
+        \\{"schema":"alphabound.intel.v1","id":"intel_op_1700000000000abcd1234","source_id":"operator.mcp","kind":"operator_hint","instrument":"BTC-USDT","headline":"Prefer patience until 4H breakout","body":"Wait for completed bar confirmation.","claims":[{"text":"Prefer patience until 4H breakout","polarity":"neutral"}],"confidence":0.75,"as_of_ms":1700000000000,"expires_ms":1700086400000,"nonce":"fedcba9876543210fedcba9876543210","signature":"ec825014d53ab11bf3f431aa82f2fd6118f6c392bae0708f3b1ac8dc41c51cae"}
+    ;
+    var parsed = Item{};
+    try parseWithKeys(testing.allocator, .{
+        .collector = test_hmac_key,
+        .operator_hint = test_operator_hint_hmac_key,
+    }, 1_700_000_001_000, raw, &parsed);
+    var canon_buf: [2048]u8 = undefined;
+    const canon = try writeCanonical(&canon_buf, &parsed);
+    try testing.expectEqualStrings(
+        "v1|intel_op_1700000000000abcd1234|operator.mcp|operator_hint|BTC-USDT|Prefer patience until 4H breakout|Wait for completed bar confirmation.|0.750|1700000000000|1700086400000|fedcba9876543210fedcba9876543210",
+        canon,
+    );
+    try testing.expectEqualStrings("ec825014d53ab11bf3f431aa82f2fd6118f6c392bae0708f3b1ac8dc41c51cae", parsed.signature());
 }

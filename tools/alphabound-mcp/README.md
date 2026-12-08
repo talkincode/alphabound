@@ -2,9 +2,11 @@
 
 MCP server that proxies AlphaBound Dashboard HTTP APIs for external agents.
 
-Observation tools are read-only. The sole write is `submit_intel`, which
-forwards a **pre-signed** `alphabound.intel.v1` envelope. MCP never holds
-`ALPHABOUND_INTEL_HMAC` and never places orders.
+Observation tools are read-only. Signed intel writes (`submit_intel` for
+pre-signed external collector envelopes; `submit_operator_hint` for
+reference-only human operator hints signed in-process with
+`ALPHABOUND_OPERATOR_HINT_HMAC`) only feed model context. MCP never holds
+`ALPHABOUND_INTEL_HMAC` and never places orders or changes risk boundaries.
 
 Protocol: `docs/INTEL.md`.
 
@@ -132,6 +134,7 @@ Clients must still present `ALPHABOUND_API_TOKEN` to the **daemon**; the MCP pro
 | `run_strategy_review` | `POST /api/v1/review/strategy` | queue one background round. The daemon applies only under its own gates (`source=review`). Not an order |
 | `rollback_params` | `POST /api/v1/params/rollback` | restore a historical version inside absolute bounds. Not an order |
 | `list_intel` | `GET /api/v1/intel` | history; no signature/nonce |
-| `submit_intel` | `POST /api/v1/intel` | pre-signed envelope only |
+| `submit_intel` | `POST /api/v1/intel` | pre-signed collector envelope only |
+| `submit_operator_hint` | `POST /api/v1/intel` | reference-only `operator_hint` signed in-process with `ALPHABOUND_OPERATOR_HINT_HMAC` (default TTL 24h, max 72h). Influences model reasoning only; not a trading/control write |
 
 No order placement, flatten, resume, or secret readout. propose_params / apply_params / rollback_params change filter parameters only, require the same admin token, and record source=mcp. `run_backtest` does not change the active version and does not place orders. It replays decisions that were already recorded; it does not call the LLM and cannot say what the model would have proposed. Copy the report's `backtest_summary` into `apply_params`. See `docs/BACKTEST.md`. `run_strategy_review` only queues a round; the daemon decides whether to propose, apply (`source=review`), or leave parameters alone. See `docs/STRATEGY_REVIEW.md`.

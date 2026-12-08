@@ -80,6 +80,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("migrations/0016_writing.sql"),
     });
     mod.addAnonymousImport("migration_0017", .{ .root_source_file = b.path("migrations/0017_strategy_cycles.sql") });
+    mod.addAnonymousImport("migration_0018", .{ .root_source_file = b.path("migrations/0018_intel_operator_hint.sql") });
     mod.addAnonymousImport("writing_article_prompt", .{
         .root_source_file = b.path("prompts/research_article.md"),
     });

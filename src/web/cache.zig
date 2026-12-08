@@ -130,6 +130,7 @@ pub const WebState = struct {
     param_versions_len: usize = 2,
     intel_inbox: ?*intel_inbox.Inbox = null,
     intel_hmac: []const u8 = "",
+    operator_hint_hmac: []const u8 = "",
     /// Stable for the process. The web thread opens it only for parameter writes.
     param_db_path: [:0]const u8 = "",
     param_allow_unbacked_apply: bool = false,
@@ -385,6 +386,7 @@ pub const WebState = struct {
                     .param_versions_json = Tls.param_versions[0..Tls.param_versions_len],
                     .intel_inbox = self.intel_inbox,
                     .intel_hmac = self.intel_hmac,
+                    .operator_hint_hmac = self.operator_hint_hmac,
                     .param_db_path = self.param_db_path,
                     .param_allow_unbacked_apply = self.param_allow_unbacked_apply,
                     .param_min_trade_notional = self.param_min_trade_notional,

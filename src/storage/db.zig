@@ -38,6 +38,7 @@ const migration_0015: [:0]const u8 = @embedFile("migration_0015");
 const migration_0014: [:0]const u8 = @embedFile("migration_0014");
 const migration_0017: [:0]const u8 = @embedFile("migration_0017");
 const migration_0016: [:0]const u8 = @embedFile("migration_0016");
+const migration_0018: [:0]const u8 = @embedFile("migration_0018");
 const intel = @import("../intel/protocol.zig");
 
 /// Ordered list of migrations; user_version tracks the applied count.
@@ -59,6 +60,7 @@ const migrations = [_][:0]const u8{
     migration_0015,
     migration_0016,
     migration_0017,
+    migration_0018,
 };
 
 /// Expected user_version for a fully migrated database (restore drills).
@@ -3665,8 +3667,8 @@ pub const IntelRepo = struct {
         return out[0 .. w.end + 1];
     }
 
-    /// Ranked, unexpired, non-D intel as JSON objects (oldest-to-newest not
-    /// required; rank order is score desc). Copies into `backing`.
+    /// Ranked, unexpired, non-D external intel as JSON objects (oldest-to-newest not
+    /// required; rank order is score desc). Operator hints are excluded here.
     pub fn listForContext(
         self: *IntelRepo,
         db: *Db,
@@ -3679,7 +3681,7 @@ pub const IntelRepo = struct {
             \\SELECT id, source_id, kind, instrument, headline, body,
             \\  claims_json, tags_json, refs_json, conf_milles,
             \\  as_of_ms, expires_ms, accepted_ms
-            \\FROM intel WHERE expires_ms > ?1 AND accepted_ms <= ?1
+            \\FROM intel WHERE kind != 'operator_hint' AND expires_ms > ?1 AND accepted_ms <= ?1
             \\ORDER BY accepted_ms DESC LIMIT 32
         );
         defer stmt.finalize();
@@ -3700,6 +3702,63 @@ pub const IntelRepo = struct {
             const start = w.end;
             intel.writeContextObject(&w, r.item, r.score, r.grade) catch break;
             ptrs[count] = backing[start..w.end];
+            count += 1;
+        }
+        return count;
+    }
+
+    /// Active operator hints (as_of_ms <= now < expires_ms) for `instrument`
+    /// (or wildcard `*`), newest first, at most 3 items. Writes context JSON
+    /// objects into `backing` (returned via `json_ptrs`) and copies hint IDs
+    /// into `id_ptrs` when provided.
+    pub fn listOperatorHintsForContext(
+        self: *IntelRepo,
+        db: *Db,
+        now_ms: i64,
+        instrument: []const u8,
+        backing: []u8,
+        json_ptrs: [][]const u8,
+        id_ptrs: ?[][]const u8,
+    ) DbError!usize {
+        _ = self;
+        var stmt = try db.prepare(
+            \\SELECT id, source_id, kind, instrument, headline, body,
+            \\  claims_json, tags_json, refs_json, conf_milles,
+            \\  as_of_ms, expires_ms, accepted_ms
+            \\FROM intel
+            \\WHERE kind = 'operator_hint'
+            \\  AND as_of_ms <= ?1 AND expires_ms > ?1
+            \\  AND (instrument = ?2 OR instrument = '*')
+            \\ORDER BY as_of_ms DESC, accepted_ms DESC, id DESC
+            \\LIMIT 3
+        );
+        defer stmt.finalize();
+        try stmt.bindInt(1, now_ms);
+        try stmt.bindText(2, instrument);
+        var w: std.Io.Writer = .fixed(backing);
+        const cap = @min(json_ptrs.len, intel.operator_hint_context_limit);
+        var count: usize = 0;
+        while (try stmt.step()) {
+            if (count >= cap) break;
+            const item = itemFromStmt(&stmt) orelse continue;
+            if (item.kind != .operator_hint) continue;
+            if (!intel.activeHint(now_ms, item.as_of_ms, item.expires_ms)) continue;
+            const start = w.end;
+            intel.writeOperatorHintContextObject(&w, &item) catch break;
+            const json_end = w.end;
+            if (id_ptrs) |ids| {
+                if (count >= ids.len) {
+                    w.end = start;
+                    break;
+                }
+                const id_start = w.end;
+                w.writeAll(item.id()) catch {
+                    w.end = start;
+                    break;
+                };
+                ids[count] = backing[id_start..w.end];
+            }
+            json_ptrs[count] = backing[start..json_end];
             count += 1;
         }
         return count;
@@ -5496,6 +5555,82 @@ test "intel repo appends, dedups, and lists without signature" {
     try testing.expectEqual(@as(usize, 1), n);
     try testing.expect(std.mem.indexOf(u8, ptrs[0], "intel_db_test_01") != null);
     try testing.expect(std.mem.indexOf(u8, ptrs[0], "\"untrusted\":true") != null);
+}
+
+test "operator hints are stored, filtered by active window and instrument, capped at 3 newest, and excluded from intel list" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [512]u8 = undefined;
+    const path = try tmpDbPath(&tmp, &path_buf);
+    var db = try Db.open(path);
+    defer db.close();
+    var repo = try IntelRepo.init(&db);
+    defer repo.deinit();
+
+    const now: i64 = 1_700_000_000_000;
+    const hour: i64 = 3_600_000;
+
+    // 4 active BTC-USDT operator hints (should keep only newest 3) + 1 expired + 1 future + 1 other instrument
+    const specs = [_]struct { id: []const u8, hl: []const u8, inst: []const u8, as_of: i64, exp: i64 }{
+        .{ .id = "intel_op_01", .hl = "Operator hint number one", .inst = "BTC-USDT", .as_of = now - 4 * hour, .exp = now + 20 * hour },
+        .{ .id = "intel_op_02", .hl = "Operator hint number two", .inst = "BTC-USDT", .as_of = now - 3 * hour, .exp = now + 20 * hour },
+        .{ .id = "intel_op_03", .hl = "Operator hint number three", .inst = "BTC-USDT", .as_of = now - 2 * hour, .exp = now + 20 * hour },
+        .{ .id = "intel_op_04", .hl = "Operator hint number four", .inst = "BTC-USDT", .as_of = now - 1 * hour, .exp = now + 20 * hour },
+        .{ .id = "intel_op_exp", .hl = "Expired operator hint now", .inst = "BTC-USDT", .as_of = now - 5 * hour, .exp = now },
+        .{ .id = "intel_op_fut", .hl = "Future operator hint soon", .inst = "BTC-USDT", .as_of = now + 1000, .exp = now + 24 * hour },
+        .{ .id = "intel_op_eth", .hl = "Other instrument ETH hint", .inst = "ETH-USDT", .as_of = now - 500, .exp = now + 24 * hour },
+    };
+    for (specs, 0..) |sp, idx| {
+        var it = intel.Item{
+            .kind = .operator_hint,
+            .conf_milles = 700,
+            .as_of_ms = sp.as_of,
+            .expires_ms = sp.exp,
+        };
+        @memcpy(it.id_buf[0..sp.id.len], sp.id);
+        it.id_len = sp.id.len;
+        const src = "operator.mcp";
+        @memcpy(it.source_buf[0..src.len], src);
+        it.source_len = src.len;
+        @memcpy(it.instrument_buf[0..sp.inst.len], sp.inst);
+        it.instrument_len = sp.inst.len;
+        @memcpy(it.headline_buf[0..sp.hl.len], sp.hl);
+        it.headline_len = sp.hl.len;
+        const body = "Reference-only operator market color.";
+        @memcpy(it.body_buf[0..body.len], body);
+        it.body_len = body.len;
+        const nonce = "0123456789abcdef0123456789abcdef";
+        @memcpy(it.nonce_buf[0..nonce.len], nonce);
+        it.nonce_len = nonce.len;
+        const claims = "[{\"text\":\"Desk view\",\"polarity\":\"bull\"}]";
+        @memcpy(it.claims_json_buf[0..claims.len], claims);
+        it.claims_json_len = claims.len;
+        @memcpy(it.tags_json_buf[0..2], "[]");
+        it.tags_json_len = 2;
+        @memcpy(it.refs_json_buf[0..2], "[]");
+        it.refs_json_len = 2;
+        intel.computeDedup(&it);
+        try intel.signItem(intel.test_operator_hint_hmac_key, &it);
+        const ins = try repo.append(&it, now - 10_000 + @as(i64, @intCast(idx)));
+        try testing.expect(!ins.duplicate);
+    }
+
+    // External ranked intel list must exclude all operator hints.
+    var intel_backing: [8192]u8 = undefined;
+    var intel_ptrs: [8][]const u8 = undefined;
+    const intel_n = try repo.listForContext(&db, now, &intel_backing, &intel_ptrs);
+    try testing.expectEqual(@as(usize, 0), intel_n);
+
+    // Operator hints list returns newest 3 active BTC-USDT hints only.
+    var hint_backing: [8192]u8 = undefined;
+    var hint_ptrs: [3][]const u8 = undefined;
+    var id_ptrs: [3][]const u8 = undefined;
+    const hint_n = try repo.listOperatorHintsForContext(&db, now, "BTC-USDT", &hint_backing, &hint_ptrs, &id_ptrs);
+    try testing.expectEqual(@as(usize, 3), hint_n);
+    try testing.expectEqualStrings("intel_op_04", id_ptrs[0]);
+    try testing.expectEqualStrings("intel_op_03", id_ptrs[1]);
+    try testing.expectEqualStrings("intel_op_02", id_ptrs[2]);
+    try testing.expect(std.mem.indexOf(u8, hint_ptrs[0], intel.operator_hint_label) != null);
 }
 
 fn testOrder(client_id: []const u8, status: []const u8) OrderRow {
