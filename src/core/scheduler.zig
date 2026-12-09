@@ -165,6 +165,10 @@ pub const Params = struct {
     volatility_exit: Decimal = Decimal.fromRaw(600_000),
     volatility_interval_ms: i64 = 180_000,
     volatility_exit_hold_ms: i64 = 900_000,
+    /// Wider volatility spacing while the book is flat (see `Scheduler.flat`):
+    /// with nothing at risk, a 3-minute re-decision between bar closes mostly
+    /// repeats the previous HOLD. 0 = off (same spacing as non-flat).
+    volatility_flat_interval_ms: i64 = 0,
     /// 0 keeps the compiled 15-minute window. The daemon sets the active version.
     volatility_window_ms: i64 = 0,
     /// 0 keeps the compiled 90-second gap.
@@ -219,9 +223,22 @@ pub const Scheduler = struct {
     price_last_ms: ?i64 = null,
     volatility_state: VolatilityStatus = .{},
     volatility_exit_since_ms: ?i64 = null,
+    /// The book holds no position worth re-deciding (BTC value below the
+    /// minimum trade notional). Set by the daemon from each snapshot before
+    /// `evaluate`; only widens volatility spacing, never event triggers.
+    flat: bool = false,
 
     pub fn init(params: Params) Scheduler {
         return .{ .params = params };
+    }
+
+    /// Spacing of volatility re-decisions: the global floor and the
+    /// high-volatility interval, widened while flat when configured.
+    pub fn volatilityIntervalMs(self: *const Scheduler) i64 {
+        const p = self.params;
+        const base = @max(p.min_interval_ms, p.volatility_interval_ms);
+        if (self.flat and p.volatility_flat_interval_ms > 0) return @max(base, p.volatility_flat_interval_ms);
+        return base;
     }
 
     fn windowMs(self: *const Scheduler) i64 {
@@ -337,7 +354,7 @@ pub const Scheduler = struct {
                 return .{ .fire = true, .reason = .drawdown_step };
         }
 
-        if (self.volatilityStatus(now_ms).active and elapsed >= @max(p.min_interval_ms, p.volatility_interval_ms))
+        if (self.volatilityStatus(now_ms).active and elapsed >= self.volatilityIntervalMs())
             return .{ .fire = true, .reason = .volatility };
 
         if (!p.price_move.isZero() and !p.price_move.isNegative() and
@@ -530,6 +547,48 @@ test "volatility repeats despite HOLD and noops but respects cooldown and preced
     try testing.expect(!s.evaluate(now, d("101"), d("0.01"), .halted).fire);
     s.params.base_interval_ms = 0;
     try testing.expect(!s.evaluate(now + 1, d("101"), Decimal.zero, .normal).fire);
+}
+
+test "flat book widens only volatility spacing; events and held books unchanged" {
+    var s = Scheduler.init(.{
+        .volatility_enter = d("0.01"),
+        .base_interval_ms = 3_600_000,
+        .review_backoff_max_ms = 14_400_000,
+        .volatility_flat_interval_ms = 900_000,
+        .drawdown_step = d("0.01"),
+    });
+    warmVolatility(&s);
+    s.observePrice(900_001, d("102"));
+    s.commit(900_001, d("102"), Decimal.zero, .normal);
+    _ = s.deferAfterHold(900_001, 14_400_000);
+
+    // Held position: the regular 3-minute volatility cadence. Ticks stay
+    // within the 90 s coverage gap so the window does not re-warm.
+    s.flat = false;
+    try testing.expectEqual(@as(i64, 180_000), s.volatilityIntervalMs());
+    var now: i64 = 900_001;
+    for (0..3) |_| {
+        now += 60_000;
+        s.observePrice(now, d("102"));
+    }
+    try testing.expectEqual(TriggerReason.volatility, s.evaluate(now, d("102"), Decimal.zero, .normal).reason);
+
+    // Flat: the same burst waits for the wider spacing…
+    s.flat = true;
+    try testing.expectEqual(@as(i64, 900_000), s.volatilityIntervalMs());
+    try testing.expect(!s.evaluate(now, d("102"), Decimal.zero, .normal).fire);
+    // …but risk/market events still cut through immediately.
+    try testing.expectEqual(TriggerReason.drawdown_step, s.evaluate(now, d("102"), d("0.01"), .normal).reason);
+    try testing.expectEqual(TriggerReason.risk_mode_change, s.evaluate(now, d("102"), Decimal.zero, .exit_only).reason);
+    now = 900_001 + 900_000;
+    for (0..12) |i| s.observePrice(900_001 + 180_000 + @as(i64, @intCast(i + 1)) * 60_000, d(if (i % 2 == 0) "100" else "102"));
+    try testing.expectEqual(TriggerReason.volatility, s.evaluate(now, d("102"), Decimal.zero, .normal).reason);
+
+    // Disabled (0) keeps the legacy spacing even when flat; never narrower than the floor.
+    s.params.volatility_flat_interval_ms = 0;
+    try testing.expectEqual(@as(i64, 180_000), s.volatilityIntervalMs());
+    s.params.volatility_flat_interval_ms = 60_000;
+    try testing.expectEqual(@as(i64, 180_000), s.volatilityIntervalMs());
 }
 
 test "volatility uses the larger global floor and toggles preserve deferrals" {

@@ -11,6 +11,31 @@ pub const State = struct {
     mode: risk.RiskMode = .exit_only,
     clean: bool = true,
 };
+
+/// Why the advisory loop is paused. Surfaced on `/api/v1/system`, the
+/// dashboard and the scheduled audit so a latch can never sit unnoticed.
+pub const PauseReason = enum {
+    none,
+    /// An operator `pause` (control file), or that choice restored across a
+    /// verified clean stop.
+    operator,
+    /// The previous process exited without a clean shutdown (crash, kill,
+    /// OOM). Boot stays paused until an operator resumes after reconciling.
+    crash_latch,
+
+    pub fn text(self: PauseReason) []const u8 {
+        return @tagName(self);
+    }
+};
+
+/// Boot-time pause decision from the durable latch: an unclean exit always
+/// pauses (even if the operator had resumed); a clean stop inherits the
+/// operator's saved choice.
+pub fn startupPause(saved: State) PauseReason {
+    if (!saved.clean) return .crash_latch;
+    if (saved.paused) return .operator;
+    return .none;
+}
 fn parse(encoded: []const u8) storage.DbError!State {
     var it = std.mem.splitScalar(u8, encoded, '|');
     if (!std.mem.eql(u8, it.next() orelse "", "v1")) return error.StepFailed;
@@ -80,6 +105,14 @@ pub fn checkpoint(kv: *storage.KvRepo, previous: *State, paused: bool, mode: ris
     if (previous.paused == next.paused and previous.mode == next.mode and !previous.clean) return;
     try save(kv, next);
     previous.* = next;
+}
+
+test "startup pause names the latch: unclean exit beats a saved resume" {
+    try std.testing.expectEqual(PauseReason.none, startupPause(.{ .paused = false, .mode = .normal, .clean = true }));
+    try std.testing.expectEqual(PauseReason.operator, startupPause(.{ .paused = true, .mode = .normal, .clean = true }));
+    try std.testing.expectEqual(PauseReason.crash_latch, startupPause(.{ .paused = false, .mode = .normal, .clean = false }));
+    try std.testing.expectEqual(PauseReason.crash_latch, startupPause(.{ .paused = true, .mode = .halted, .clean = false }));
+    try std.testing.expectEqualStrings("crash_latch", PauseReason.crash_latch.text());
 }
 
 test "safety checkpoints retain halt/pause and reject malformed data" {

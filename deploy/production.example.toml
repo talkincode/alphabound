@@ -72,6 +72,7 @@ volatility_enter = 0.01             # ~15m (high-low)/low >=1% enters frequent r
 volatility_exit = 0.006             # <=0.6% continuously for exit_hold to leave frequent review
 volatility_interval_ms = 180000     # 3m in high volatility; global decision_min_interval_ms still applies
 volatility_exit_hold_ms = 900000    # 15m exit hysteresis; >90s tick gaps require new 15m warmup
+volatility_flat_interval_ms = 900000 # flat book (no BTC worth a min trade): space volatility reviews 15m; 0/omitted = off
 prompt_dir = "/etc/alphabound/prompts"
 enabled = true
 llm_reflection = true

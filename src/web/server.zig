@@ -2006,8 +2006,26 @@ fn handleConnection(io: std.Io, stream: std.Io.net.Stream, ctx_fn: ContextFn, us
 
     var req = server.receiveHead() catch return;
 
+    // RFC 9110 §10.1.1 defines only "100-continue". std answers other values
+    // by failing the response write, and its body reader asserts the header
+    // is absent — a single request must never be able to abort the daemon.
+    if (req.head.expect) |expect| {
+        if (!std.ascii.eqlIgnoreCase(expect, "100-continue")) {
+            req.head.expect = null;
+            try req.respond("{\"error\":\"expectation_failed\"}", .{
+                .status = .expectation_failed,
+                .keep_alive = false,
+                .extra_headers = &.{
+                    .{ .name = "content-type", .value = "application/json" },
+                },
+            });
+            return;
+        }
+        req.head.expect = "100-continue";
+    }
+
     // Copy request-line fields and auth headers BEFORE body read:
-    // `readerExpectNone` invalidates head string slices.
+    // reading the body invalidates head string slices.
     var target_buf: [512]u8 = undefined;
     const target_len = @min(req.head.target.len, target_buf.len);
     @memcpy(target_buf[0..target_len], req.head.target[0..target_len]);
@@ -2043,8 +2061,11 @@ fn handleConnection(io: std.Io, stream: std.Io.net.Stream, ctx_fn: ContextFn, us
         if (content_length) |cl| {
             const body_cap: usize = if (backtest_upload) 1_048_576 else body_storage.len;
             if (cl > body_cap) {
+                // Refuse without inviting the body (no "100 Continue").
+                req.head.expect = null;
                 try req.respond("{\"error\":\"body_too_large\"}", .{
                     .status = .payload_too_large,
+                    .keep_alive = false,
                     .extra_headers = &.{
                         .{ .name = "content-type", .value = "application/json" },
                     },
@@ -2055,8 +2076,10 @@ fn handleConnection(io: std.Io, stream: std.Io.net.Stream, ctx_fn: ContextFn, us
                 const want: usize = @intCast(cl);
                 if (want > body_storage.len) {
                     body_heap = std.heap.page_allocator.alloc(u8, want) catch {
+                        req.head.expect = null;
                         try req.respond("{\"error\":\"backtest_failed\"}", .{
                             .status = .internal_server_error,
+                            .keep_alive = false,
                             .extra_headers = &.{
                                 .{ .name = "content-type", .value = "application/json" },
                             },
@@ -2066,10 +2089,13 @@ fn handleConnection(io: std.Io, stream: std.Io.net.Stream, ctx_fn: ContextFn, us
                     body_ptr = body_heap.ptr;
                 }
                 var body_reader_buf: [512]u8 = undefined;
-                const br = req.readerExpectNone(&body_reader_buf);
+                // Sends "100 Continue" first when the client asked for it,
+                // then reads exactly Content-Length bytes.
+                const br = req.readerExpectContinue(&body_reader_buf) catch return;
                 br.readSliceAll(body_ptr[0..want]) catch {
                     try req.respond("{\"error\":\"bad_body\"}", .{
                         .status = .bad_request,
+                        .keep_alive = false,
                         .extra_headers = &.{
                             .{ .name = "content-type", .value = "application/json" },
                         },
@@ -2080,6 +2106,8 @@ fn handleConnection(io: std.Io, stream: std.Io.net.Stream, ctx_fn: ContextFn, us
             }
         }
     }
+    // No body was read (GET, empty POST): answer without "100 Continue".
+    req.head.expect = null;
 
     var cookie_buf: [256]u8 = undefined;
     var auth_buf: [4096]u8 = undefined;
@@ -2124,10 +2152,15 @@ fn handleConnection(io: std.Io, stream: std.Io.net.Stream, ctx_fn: ContextFn, us
     else
         null;
 
+    // One request per connection (the stream closes on return), so never
+    // advertise keep-alive. This also keeps std's keep-alive body discard —
+    // whose assertions a bodyless or partial POST could trip — out of the
+    // response path entirely.
     if (resp.set_cookie) |sc| {
         if (retry_hdr) |ra| {
             try req.respond(resp.body, .{
                 .status = resp.status,
+                .keep_alive = false,
                 .extra_headers = &.{
                     .{ .name = "content-type", .value = resp.content_type },
                     .{ .name = "cache-control", .value = "no-store" },
@@ -2138,6 +2171,7 @@ fn handleConnection(io: std.Io, stream: std.Io.net.Stream, ctx_fn: ContextFn, us
         } else {
             try req.respond(resp.body, .{
                 .status = resp.status,
+                .keep_alive = false,
                 .extra_headers = &.{
                     .{ .name = "content-type", .value = resp.content_type },
                     .{ .name = "cache-control", .value = "no-store" },
@@ -2148,6 +2182,7 @@ fn handleConnection(io: std.Io, stream: std.Io.net.Stream, ctx_fn: ContextFn, us
     } else if (retry_hdr) |ra| {
         try req.respond(resp.body, .{
             .status = resp.status,
+            .keep_alive = false,
             .extra_headers = &.{
                 .{ .name = "content-type", .value = resp.content_type },
                 .{ .name = "cache-control", .value = "no-store" },
@@ -2157,6 +2192,7 @@ fn handleConnection(io: std.Io, stream: std.Io.net.Stream, ctx_fn: ContextFn, us
     } else {
         try req.respond(resp.body, .{
             .status = resp.status,
+            .keep_alive = false,
             .extra_headers = &.{
                 .{ .name = "content-type", .value = resp.content_type },
                 .{ .name = "cache-control", .value = "no-store" },

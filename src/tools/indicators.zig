@@ -140,6 +140,12 @@ pub const HTF_RANGE_PERIOD: usize = 20;
 pub const ReversalStatus = enum {
     confirmed,
     continuation,
+    /// 4H recovery established on completed bars (trend_up and close above
+    /// SMA20) while 1D is still down or below its SMA20. Sits between a fresh
+    /// turn (`confirmed`, only true for a few bars) and daily confirmation
+    /// (`continuation`): without it a V-shaped recovery reads `unconfirmed`
+    /// for days after the 4H turn has aged out.
+    emerging,
     unconfirmed,
     unavailable,
 
@@ -272,7 +278,13 @@ pub fn computeFlatReentrySignals(
             d1_supportive and h4_supportive
         else
             d1_supportive or h4_supportive;
-        out.reversal_status = if (structure_supportive) .continuation else .unconfirmed;
+        const h4_recovery = if (out.h4) |h4| h4.regime == .trend_up and h4.close_above_sma20 else false;
+        out.reversal_status = if (structure_supportive)
+            .continuation
+        else if (h4_recovery and !d1_supportive)
+            .emerging
+        else
+            .unconfirmed;
     }
 
     if (h4_bo) |b| {
@@ -1312,4 +1324,21 @@ test "flat_reentry_signals classifies confirmed, continuation, unconfirmed, unav
     var parsed_turn = try std.json.parseFromSlice(std.json.Value, testing.allocator, turn_json, .{});
     defer parsed_turn.deinit();
     try testing.expectEqualStrings("confirmed", parsed_turn.value.object.get("reversal").?.object.get("status").?.string);
+
+    // 7. Production shape (2026-12): 1D still trend_down, 4H uptrend already
+    // older than the 5-bar turn window and its breakout comes from a trend_up
+    // window. Neither turn nor breakout can confirm, so this used to read
+    // `unconfirmed` through the whole recovery; it is `emerging`.
+    const emerging_sig = computeFlatReentrySignals(&down, &up);
+    try testing.expectEqual(ReversalStatus.emerging, emerging_sig.reversal_status);
+    try testing.expectEqual(Regime.trend_down, emerging_sig.daily.?.regime);
+    try testing.expectEqual(Regime.trend_up, emerging_sig.h4.?.regime);
+    const emerging_json = try formatFlatReentrySignals(&json_buf, emerging_sig);
+    var parsed_emerging = try std.json.parseFromSlice(std.json.Value, testing.allocator, emerging_json, .{});
+    defer parsed_emerging.deinit();
+    try testing.expectEqualStrings("emerging", parsed_emerging.value.object.get("reversal").?.object.get("status").?.string);
+
+    // A 4H that is merely above SMA20 without a trend_up slope stays unconfirmed.
+    const flat_h4_sig = computeFlatReentrySignals(&down, &range_bars);
+    try testing.expectEqual(ReversalStatus.unconfirmed, flat_h4_sig.reversal_status);
 }

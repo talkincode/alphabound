@@ -29,7 +29,17 @@ AlphaBound 管理命令**不走网络**：CLI 写入 DB 同目录控制文件，
 控制文件：`var/trading.control`（one-shot，消费后删除）  
 状态文件：`var/trading.control.state`
 
-Dashboard `/api/v1/system` 含 `"paused": true|false`。
+Dashboard `/api/v1/system` 含 `"paused": true|false` 与 `"pause": {"reason", "since_ms"}`：
+
+| `pause.reason` | 含义 |
+|---|---|
+| `none` | 未暂停 |
+| `operator` | 操作员 `pause`，或干净停机后继承的操作员暂停 |
+| `crash_latch` | 上一进程**非正常退出**（崩溃、kill -9、OOM），启动后自动保持暂停，直到操作员核对订单/对账后 `resume` |
+
+崩溃闩锁不会自动解除。启动时写 `SAFETY_LATCH_PAUSED` 事件与 `[safety]` 日志，Dashboard 顶栏标红，
+定时审计在闩锁期间每轮报 `self.crash_latch`（alert）；操作员暂停超过 12 小时报 `self.paused`
+（warn），超过 72 小时升为 alert。
 
 ## 安全
 
