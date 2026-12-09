@@ -128,6 +128,9 @@ pub const Config = struct {
     volatility_exit: Decimal = Decimal.parse("0.006") catch unreachable,
     volatility_interval_ms: u32 = 180_000,
     volatility_exit_hold_ms: u32 = 900_000,
+    /// Opt-in: wider volatility re-decision spacing while the book is flat
+    /// (no BTC worth a minimum trade). 0 = off; otherwise 3–60 minutes.
+    volatility_flat_interval_ms: u32 = 0,
     /// Cap for honoring a HOLD proposal's `review_after` as a regular-cadence
     /// backoff (ms); 0 disables (legacy fixed cadence). Event triggers
     /// (price_move / drawdown_step / risk_mode_change) always cut through.
@@ -532,6 +535,11 @@ fn applyKey(a: std.mem.Allocator, cfg: *Config, section: []const u8, key: []cons
             cfg.volatility_exit_hold_ms = parseInt(u32, val) catch return error.InvalidValue;
             if (cfg.volatility_exit_hold_ms < 60_000 or
                 cfg.volatility_exit_hold_ms > 3_600_000) return error.InvalidValue;
+        } else if (std.mem.eql(u8, key, "volatility_flat_interval_ms")) {
+            cfg.volatility_flat_interval_ms = parseInt(u32, val) catch return error.InvalidValue;
+            if (cfg.volatility_flat_interval_ms != 0 and
+                (cfg.volatility_flat_interval_ms < 180_000 or
+                    cfg.volatility_flat_interval_ms > 3_600_000)) return error.InvalidValue;
         } else if (std.mem.eql(u8, key, "review_backoff_max_ms")) {
             cfg.review_backoff_max_ms = parseInt(u32, val) catch return error.InvalidValue;
         } else if (std.mem.eql(u8, key, "event_noop_backoff_max_ms")) {
@@ -933,8 +941,19 @@ test "volatility scheduling is opt-in and validates hysteresis independent of ke
         "[agent]\nvolatility_interval_ms = 3600001",
         "[agent]\nvolatility_exit_hold_ms = 59999",
         "[agent]\nvolatility_exit_hold_ms = 3600001",
+        "[agent]\nvolatility_flat_interval_ms = 179999",
+        "[agent]\nvolatility_flat_interval_ms = 3600001",
     };
     for (invalid) |text| try testing.expectError(error.InvalidValue, parse(testing.allocator, text));
+
+    // Flat-book spacing is opt-in: absent or 0 keeps the legacy cadence.
+    try testing.expectEqual(@as(u32, 0), defaults.volatility_flat_interval_ms);
+    var flat = try parse(testing.allocator, "[agent]\nvolatility_flat_interval_ms = 900000\n");
+    defer flat.deinit();
+    try testing.expectEqual(@as(u32, 900_000), flat.volatility_flat_interval_ms);
+    var flat_off = try parse(testing.allocator, "[agent]\nvolatility_flat_interval_ms = 0\n");
+    defer flat_off.deinit();
+    try testing.expectEqual(@as(u32, 0), flat_off.volatility_flat_interval_ms);
 }
 
 test "proposal validity keys parse, default conservatively and reject nonsense" {

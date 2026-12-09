@@ -119,6 +119,7 @@ timeout_ms = 180000            # 复盘 LLM 超时，默认 180000，最小 3000
 | `volatility_exit` | decimal | `0.006` | 振幅 ≤ 该比例且持续 `volatility_exit_hold_ms` 才退出高波动档 |
 | `volatility_interval_ms` | u32 | `180000` | 高波动档的复查间隔；仍受 `decision_min_interval_ms` 约束 |
 | `volatility_exit_hold_ms` | u32 | `900000` | 退出高波动档所需的连续低振幅时长 |
+| `volatility_flat_interval_ms` | u32 | `0` | 空仓（BTC 市值低于最小交易额）时高波动复查的间隔；0 关闭（同 `volatility_interval_ms`），否则 3–60 分钟。价格、回撤、风险模式等事件触发不受影响 |
 | `prompt_dir` | path | `prompts` | Prompt 目录 |
 | `enabled` | bool | `true` | false 时永不调 LLM |
 | `llm_reflection` | bool | `true` | 有效提案后跑 LLM 结构化反思；失败回退确定性 |

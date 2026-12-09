@@ -45,6 +45,7 @@ volatility_enter = 0.01            # 约15分钟振幅 ≥1% 进入高波动档�
 volatility_exit = 0.006            # 振幅 ≤0.6% 持续 exit_hold 后恢复原调度
 volatility_interval_ms = 180000    # 高波动每3分钟复查，仍受 decision_min_interval_ms 约束
 volatility_exit_hold_ms = 900000   # 退出需持续15分钟；行情中断>90秒重新预热
+volatility_flat_interval_ms = 900000 # 空仓时高波动复查放宽到15分钟；0或省略=关闭（价格/回撤/风险事件不受影响）
 llm_reflection_on_hold = false      # HOLD 提案默认用确定性反思,省一次 LLM 调用
 llm_reflection_hold_every = 6       # 但每第 N 次连续空转、以及 position/cash tension 成立时仍做 LLM 反思 (0 = 从不)
 prompt_dir = "/etc/alphabound/prompts"

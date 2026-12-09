@@ -625,6 +625,10 @@ pub const RuntimeStatus = struct {
     review_ms: i64 = 0,
     review_next_short_due_ms: i64 = 0,
     review_next_long_due_ms: i64 = 0,
+    // Advisory-loop pause surface: static reason text ("none" | "operator" |
+    // "crash_latch") and when the pause began (0 = not paused).
+    pause_reason: []const u8 = "none",
+    paused_since_ms: i64 = 0,
     // Owned scratch for mutable strings
     bid_buf: [48]u8 = undefined,
     bid_len: usize = 0,
@@ -660,6 +664,13 @@ pub const RuntimeStatus = struct {
         @memcpy(self.bid_buf[0..n], bid_txt[0..n]);
         self.bid_len = n;
         self.last_bid = self.bid_buf[0..self.bid_len];
+    }
+    /// `reason` must be static text (e.g. `safety.PauseReason.text()`).
+    pub fn setPause(self: *RuntimeStatus, reason: []const u8, since_ms: i64) void {
+        self.acquire();
+        defer self.release();
+        self.pause_reason = reason;
+        self.paused_since_ms = since_ms;
     }
     pub fn setPub(self: *RuntimeStatus, status: []const u8, detail: []const u8) void {
         self.acquire();
@@ -1263,9 +1274,37 @@ fn writeReview(w: *std.Io.Writer, cfg: *const config.Config, st: *const RuntimeS
     );
 }
 
+/// `"pause":{"reason":..,"since_ms":..},` — why the advisory loop is paused.
+/// A running loop always reports `none` / 0 whatever the stale status says.
+fn writePause(w: *std.Io.Writer, paused: bool, st: *const RuntimeStatus) !void {
+    try w.print("\"pause\":{{\"reason\":\"{s}\",\"since_ms\":{d}}},", .{
+        if (paused) st.pause_reason else "none",
+        if (paused) st.paused_since_ms else 0,
+    });
+}
+
+test "system pause JSON names the latch only while paused" {
+    var st: RuntimeStatus = .{};
+    st.setPause("crash_latch", 1234);
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try w.writeByte('{');
+    try writePause(&w, true, &st);
+    try w.writeAll("\"x\":0}");
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, w.buffered(), .{});
+    defer parsed.deinit();
+    const pause = parsed.value.object.get("pause").?.object;
+    try std.testing.expectEqualStrings("crash_latch", pause.get("reason").?.string);
+    try std.testing.expectEqual(@as(i64, 1234), pause.get("since_ms").?.integer);
+
+    var w2: std.Io.Writer = .fixed(&buf);
+    try writePause(&w2, false, &st);
+    try std.testing.expectEqualStrings("\"pause\":{\"reason\":\"none\",\"since_ms\":0},", w2.buffered());
+}
+
 fn writeVolatility(w: *std.Io.Writer, cfg: *const config.Config, st: *const RuntimeStatus) !void {
     try w.print(
-        "{{\"enabled\":{},\"ready\":{},\"active\":{},\"range\":\"{f}\",\"as_of_ms\":{d},\"window_ms\":{d},\"max_gap_ms\":{d},\"enter\":\"{f}\",\"exit\":\"{f}\",\"interval_ms\":{d},\"exit_hold_ms\":{d}}}",
+        "{{\"enabled\":{},\"ready\":{},\"active\":{},\"range\":\"{f}\",\"as_of_ms\":{d},\"window_ms\":{d},\"max_gap_ms\":{d},\"enter\":\"{f}\",\"exit\":\"{f}\",\"interval_ms\":{d},\"exit_hold_ms\":{d},\"flat_interval_ms\":{d}}}",
         .{
             !cfg.volatility_enter.isZero(),
             st.volatility.ready,
@@ -1278,6 +1317,8 @@ fn writeVolatility(w: *std.Io.Writer, cfg: *const config.Config, st: *const Runt
             cfg.volatility_exit,
             @max(cfg.decision_min_interval_ms, cfg.volatility_interval_ms),
             cfg.volatility_exit_hold_ms,
+            // Effective flat-book spacing; 0 = same as interval_ms.
+            if (cfg.volatility_flat_interval_ms == 0) 0 else @max(@max(cfg.decision_min_interval_ms, cfg.volatility_interval_ms), cfg.volatility_flat_interval_ms),
         },
     );
 }
@@ -1376,6 +1417,7 @@ pub fn refreshSystemCache(
             memory.MAX_MEMORIES,
         },
     ) catch return;
+    writePause(&w, paused, st) catch return;
     if (cfg.llm_error_persist_enabled) w.writeAll("\"llm_error_persist_enabled\":true,") catch return;
     w.print(
         "\"agent\":{{\"total\":{d},\"ok\":{d},\"invalid\":{d},\"errors\":{d},\"valid_rate\":{d:.1},\"tool_calls\":{d}}},",

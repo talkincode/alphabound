@@ -680,10 +680,28 @@ pub fn main(init: std.process.Init) !u8 {
     var kv_repo = try ab.storage.KvRepo.init(&db);
     defer kv_repo.deinit();
     var saved_safety = try ab.safety.load(&db, &kv_repo);
-    const startup_paused = saved_safety.paused or !saved_safety.clean;
+    const startup_pause = ab.safety.startupPause(saved_safety);
+    const startup_paused = startup_pause != .none;
+    const prior_safety = saved_safety;
     // Arm the crash latch before any worker can start. A crash between a
     // mode change and its checkpoint still cannot silently resume buys.
     try ab.safety.checkpoint(&kv_repo, &saved_safety, startup_paused, saved_safety.mode);
+    switch (startup_pause) {
+        // Say so loudly: a latch that only shows up as a missing decision
+        // stream once went unnoticed for weeks.
+        .crash_latch => {
+            std.debug.print("[safety] previous run did not shut down cleanly — starting PAUSED (crash latch); agent decisions stay off until an operator resumes\n", .{});
+            var latch_buf: [160]u8 = undefined;
+            const latch_payload = std.fmt.bufPrint(
+                &latch_buf,
+                "{{\"reason\":\"unclean_exit\",\"previous_paused\":{},\"previous_mode\":\"{s}\"}}",
+                .{ prior_safety.paused, prior_safety.mode.jsonName() },
+            ) catch "{\"reason\":\"unclean_exit\"}";
+            logEventPayload(&events_repo, &engine, "SAFETY_LATCH_PAUSED", "core", "CRITICAL", &cfg, latch_payload);
+        },
+        .operator => std.debug.print("[safety] restored operator pause from the previous run\n", .{}),
+        .none => {},
+    }
     switch (saved_safety.mode) {
         .halted => _ = try engine.apply(.{ .risk_trigger = .fatal }),
         .flattening => _ = try engine.apply(.{ .risk_trigger = .exit_trigger }),
@@ -1069,6 +1087,19 @@ pub fn main(init: std.process.Init) !u8 {
     // Local admin pause flag (control file). Risk/market loop keeps running.
     var admin_paused: bool = startup_paused;
     var runtime_status = RuntimeStatus{};
+    // Why and since when the advisory loop is paused (dashboard + audit).
+    var pause_reason: ab.safety.PauseReason = startup_pause;
+    var paused_since_ms: i64 = 0;
+    if (startup_paused) {
+        const boot_pause_ms = nowMs();
+        paused_since_ms = boot_pause_ms;
+        if (startup_pause == .operator) {
+            // A clean restart keeps the operator's pause: date it from that command.
+            const age = auditLatestAge(&db, "SELECT ts FROM events WHERE type = 'ADMIN_PAUSED' ORDER BY seq DESC LIMIT 1", boot_pause_ms);
+            if (age >= 0) paused_since_ms = boot_pause_ms - age;
+        }
+    }
+    runtime_status.setPause(pause_reason.text(), paused_since_ms);
     var res_sampler = ab.resources.Sampler.init();
 
     var control_path_buf: [640]u8 = undefined;
@@ -1138,6 +1169,7 @@ pub fn main(init: std.process.Init) !u8 {
         .volatility_exit = cfg.volatility_exit,
         .volatility_interval_ms = cfg.volatility_interval_ms,
         .volatility_exit_hold_ms = cfg.volatility_exit_hold_ms,
+        .volatility_flat_interval_ms = cfg.volatility_flat_interval_ms,
         .volatility_window_ms = param_snap.params.volatility_window_ms,
         .volatility_gap_ms = param_snap.params.volatility_gap_ms,
     });
@@ -1241,6 +1273,9 @@ pub fn main(init: std.process.Init) !u8 {
         .agent_on = agent_on,
         .now_boot_ms = now_boot,
         .params = param_snap,
+        // Seeded before the lane starts: the loop publishes the pause only on
+        // its first spin, and a latched boot must not run a due review first.
+        .paused = std.atomic.Value(bool).init(admin_paused),
     };
     think.mem_count.store(mem_store.count(), .release);
     think.start() catch |err| {
@@ -1382,12 +1417,20 @@ pub fn main(init: std.process.Init) !u8 {
             if (req.cmd != .none) {
                 switch (req.cmd) {
                     .pause => {
+                        // An explicit operator pause takes ownership of a crash
+                        // latch; the pause clock keeps its original start.
+                        if (!admin_paused) paused_since_ms = nowMs();
                         admin_paused = true;
+                        pause_reason = .operator;
+                        runtime_status.setPause(pause_reason.text(), paused_since_ms);
                         std.debug.print("[admin] paused\n", .{});
                         logEvent(&events_repo, &engine, "ADMIN_PAUSED", "admin", "CRITICAL", &cfg);
                     },
                     .unpause => {
                         admin_paused = false;
+                        pause_reason = .none;
+                        paused_since_ms = 0;
+                        runtime_status.setPause(pause_reason.text(), paused_since_ms);
                         // Leave HALTED only via explicit operator resume (AC-RK3).
                         const rm = engine.snapshot().risk_mode;
                         if (rm == .halted) {
@@ -1626,6 +1669,10 @@ pub fn main(init: std.process.Init) !u8 {
             }
         }
 
+        // Nothing at risk on a flat book: volatility re-decisions may be spaced
+        // wider (opt-in `volatility_flat_interval_ms`); events are unaffected.
+        agent_sched.flat = bookIsFlat(engine.snapshot(), cfg.min_trade_notional);
+
         const llm_alert_due = cfg.llm_alert_enabled and agent_on and !admin_paused and
             (think.isBusy() or think.jobs.depth() > 0 or
                 evaluateAgentSchedule(&agent_sched, engine.snapshot(), nowMs()).fire);
@@ -1650,8 +1697,8 @@ pub fn main(init: std.process.Init) !u8 {
                     const vol = schedulerVolatilityStatus(&agent_sched, snap_now, tnow);
                     const trig_payload = std.fmt.bufPrint(
                         &trig_buf,
-                        "{{\"reason\":\"{s}\",\"hour_utc\":{d},\"interval_ms\":{d},\"elapsed_ms\":{d},\"volatility\":{{\"ready\":{},\"active\":{},\"range\":\"{f}\",\"interval_ms\":{d}}}}}",
-                        .{ reason_txt, ab.scheduler.hourUtc(tnow), agent_sched.params.effectiveInterval(ab.scheduler.hourUtc(tnow)), elapsed_ms, vol.ready, vol.active, vol.range, @max(agent_sched.params.min_interval_ms, agent_sched.params.volatility_interval_ms) },
+                        "{{\"reason\":\"{s}\",\"hour_utc\":{d},\"interval_ms\":{d},\"elapsed_ms\":{d},\"volatility\":{{\"ready\":{},\"active\":{},\"range\":\"{f}\",\"interval_ms\":{d},\"flat\":{}}}}}",
+                        .{ reason_txt, ab.scheduler.hourUtc(tnow), agent_sched.params.effectiveInterval(ab.scheduler.hourUtc(tnow)), elapsed_ms, vol.ready, vol.active, vol.range, agent_sched.volatilityIntervalMs(), agent_sched.flat },
                     ) catch "{\"reason\":\"unknown\"}";
                     logEventPayload(&events_repo, &engine, "AGENT_TRIGGER", "agent", "INFO", &cfg, trig_payload);
                     var think_job = ThinkJob{ .bh_cmp = last_bh_cmp };
@@ -1698,7 +1745,11 @@ pub fn main(init: std.process.Init) !u8 {
                     last_audit_ms = tnow;
                     const agent_live = agent_on and
                         cfg.decision_interval_ms > 0 and !admin_paused;
-                    runScheduledAudit(&db, &audit_repo, &events_repo, &engine, &cfg, &web_state, &runtime_status, agent_live, llm_alert_due, boot_ms, env);
+                    runScheduledAudit(&db, &audit_repo, &events_repo, &engine, &cfg, &web_state, &runtime_status, agent_live, llm_alert_due, boot_ms, env, .{
+                        .paused = admin_paused,
+                        .crash_latch = admin_paused and pause_reason == .crash_latch,
+                        .since_ms = paused_since_ms,
+                    });
                     refreshSystemCache(&web_state, &db, &cfg, think.mem_count.load(.acquire), boot_ms, okx_env != null, envGetTruthy(env, "ALPHABOUND_PRIVATE_WS"), agent_on, admin_paused, &runtime_status, &risk_latency);
                 }
             }
@@ -3283,6 +3334,25 @@ fn evaluateAgentSchedule(sched: *const ab.scheduler.Scheduler, snap: ab.state.Po
     // must also satisfy the engine's stricter current-quote freshness check.
     if (verdict.reason == .volatility and !schedulerVolatilityStatus(sched, snap, now).active) return .{};
     return verdict;
+}
+
+/// For scheduling only: BTC worth less than one minimum trade cannot be sold
+/// and carries no position risk worth a frequent re-decision.
+fn bookIsFlat(snap: ab.state.PortfolioState, min_notional: ab.decimal.Decimal) bool {
+    if (snap.btc_total.isZero()) return true;
+    const value = snap.btc_total.mul(snap.bid_price, .down) catch return false;
+    return value.lt(min_notional);
+}
+
+test "flat book: zero or dust BTC, never a real position" {
+    const D = ab.decimal.Decimal;
+    var snap: ab.state.PortfolioState = .{ .bid_price = D.fromInt(50_000) };
+    try std.testing.expect(bookIsFlat(snap, D.fromInt(10)));
+    snap.btc_total = try D.parse("0.0001"); // 5 USDT < 10 USDT minimum
+    try std.testing.expect(bookIsFlat(snap, D.fromInt(10)));
+    snap.btc_total = try D.parse("0.001"); // 50 USDT
+    try std.testing.expect(!bookIsFlat(snap, D.fromInt(10)));
+    try std.testing.expect(!bookIsFlat(snap, D.zero));
 }
 
 test "volatility integration rejects stale/future quotes and respects advisory gates" {
@@ -6239,6 +6309,15 @@ fn publishLlmAlerts(
     }
 }
 
+/// Advisory-loop pause facts for the scheduled audit.
+const AuditPause = struct {
+    paused: bool = false,
+    /// Paused at boot by an unclean exit and not yet taken over by an operator.
+    crash_latch: bool = false,
+    /// When the pause began (wall ms); 0 = unknown.
+    since_ms: i64 = 0,
+};
+
 fn runScheduledAudit(
     db: *ab.storage.Db,
     audit_repo: *ab.storage.AuditReportsRepo,
@@ -6251,6 +6330,7 @@ fn runScheduledAudit(
     decision_due: bool,
     boot_ms: i64,
     env: *const std.process.Environ.Map,
+    pause: AuditPause,
 ) void {
     const now = nowMs();
     const window_ms: i64 = @intCast(cfg.audit_interval_ms);
@@ -6355,6 +6435,9 @@ fn runScheduledAudit(
         .flattening => "FLATTENING",
         .halted => "HALTED",
     };
+    in.paused = pause.paused;
+    in.pause_crash_latch = pause.paused and pause.crash_latch;
+    in.paused_age_ms = if (pause.paused and pause.since_ms > 0) @max(@as(i64, 0), now - pause.since_ms) else -1;
 
     // --- evaluate + publish ---
     var findings_buf: [8192]u8 = undefined;

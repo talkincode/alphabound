@@ -10,7 +10,7 @@
 //!   data  — snapshot invariants (equity identity, HWM, drawdown), sample
 //!           freshness, SQLite quick_check
 //!   flow  — trigger→proposal→admission→reflection chain, backups, faults
-//!   self  — audit cadence itself, risk mode visibility
+//!   self  — audit cadence itself, risk mode visibility, pause / crash latch
 //!
 //! Findings power the dashboard alert bell; nothing here can touch trading.
 
@@ -83,7 +83,20 @@ pub const Input = struct {
     /// ms since previous audit report; -1 = first audit.
     last_audit_age_ms: i64 = -1,
     risk_mode: []const u8 = "NORMAL",
+    /// Advisory loop paused (operator or crash latch). While paused the
+    /// zombie check is meaningless, so the pause itself must be reported.
+    paused: bool = false,
+    /// The pause began at boot because the previous process exited uncleanly.
+    pause_crash_latch: bool = false,
+    /// ms since the pause began; -1 = unknown.
+    paused_age_ms: i64 = -1,
 };
+
+/// An operator pause becomes a warning after this long, and an alert after
+/// `operator_pause_alert_ms`. A crash latch is an alert at any age: it needs a
+/// human to reconcile and resume, and nothing else announces it.
+pub const operator_pause_warn_ms: i64 = 12 * 3_600_000;
+pub const operator_pause_alert_ms: i64 = 72 * 3_600_000;
 
 const W = std.Io.Writer;
 
@@ -221,6 +234,16 @@ pub fn writeFindings(w: *W, in: Input) W.Error!Severity {
     if (!std.mem.eql(u8, in.risk_mode, "NORMAL")) {
         overall = overall.max(try finding(w, &first, "self.risk_mode", .warn, "风险模式为 {s}（非 NORMAL）", .{in.risk_mode}));
     }
+    if (in.paused) {
+        const minutes = if (in.paused_age_ms >= 0) @divTrunc(in.paused_age_ms, 60_000) else -1;
+        if (in.pause_crash_latch) {
+            overall = overall.max(try finding(w, &first, "self.crash_latch", .alert, "上次进程非正常退出，启动后保持暂停已 {d} 分钟：Agent 不做任何决策，核对订单与对账后需人工 resume", .{minutes}));
+        } else if (in.paused_age_ms >= operator_pause_alert_ms) {
+            overall = overall.max(try finding(w, &first, "self.paused", .alert, "管理暂停已持续 {d} 小时，Agent 不做任何决策", .{@divTrunc(in.paused_age_ms, 3_600_000)}));
+        } else if (in.paused_age_ms >= operator_pause_warn_ms) {
+            overall = overall.max(try finding(w, &first, "self.paused", .warn, "管理暂停已持续 {d} 小时，Agent 不做任何决策", .{@divTrunc(in.paused_age_ms, 3_600_000)}));
+        }
+    }
 
     try w.writeByte(']');
     return overall;
@@ -238,13 +261,14 @@ pub fn writeReport(w: *W, in: Input, audit_id: []const u8, ts: []const u8) W.Err
     };
     try w.print("\"status\":\"{s}\",\"findings\":{s},", .{ overall.text(), fw.buffered() });
     try w.print(
-        "\"stats\":{{\"runs_total\":{d},\"runs_ok\":{d},\"runs_invalid\":{d},\"runs_error\":{d},\"consecutive_failures\":{d},\"last_proposal_age_ms\":{d},\"tool_calls\":{d},\"tool_latency_max_ms\":{d},\"runs_without_tools\":{d},\"market_stale\":{d},\"triggers\":{d},\"outcomes\":{d},\"proposals\":{d},\"admissions\":{d},\"reflections\":{d},\"backups_ok\":{d},\"critical_faults\":{d},\"equity_sample_age_ms\":{d}}}}}",
+        "\"stats\":{{\"runs_total\":{d},\"runs_ok\":{d},\"runs_invalid\":{d},\"runs_error\":{d},\"consecutive_failures\":{d},\"last_proposal_age_ms\":{d},\"tool_calls\":{d},\"tool_latency_max_ms\":{d},\"runs_without_tools\":{d},\"market_stale\":{d},\"triggers\":{d},\"outcomes\":{d},\"proposals\":{d},\"admissions\":{d},\"reflections\":{d},\"backups_ok\":{d},\"critical_faults\":{d},\"equity_sample_age_ms\":{d},\"paused\":{},\"pause_crash_latch\":{},\"paused_age_ms\":{d}}}}}",
         .{
             in.runs_total,           in.runs_ok,              in.runs_invalid,     in.runs_error,
             in.consecutive_failures, in.last_proposal_age_ms, in.tool_calls_total, in.tool_latency_max_ms,
             in.runs_without_tools,   in.market_stale_count,   in.triggers,         in.outcomes,
             in.proposals,            in.admissions,           in.reflections,      in.backup_ok_count,
-            in.critical_faults,      in.equity_sample_age_ms,
+            in.critical_faults,      in.equity_sample_age_ms, in.paused,           in.pause_crash_latch,
+            in.paused_age_ms,
         },
     );
     return overall;
@@ -394,6 +418,53 @@ test "LLM alert thresholds, stale due gating, and disabled equivalence" {
     in.llm_status_age_ms = -1;
     w = .fixed(&buf);
     try testing.expectEqual(Severity.ok, try writeLlmFindings(&w, in));
+}
+
+test "a paused loop is reported instead of silently skipping the zombie check" {
+    // Production incident shape: crash latch, no decisions for weeks, audit "ok".
+    var in = healthyInput();
+    in.agent_enabled = false;
+    in.runs_total = 0;
+    in.runs_ok = 0;
+    in.tool_calls_total = 0;
+    in.triggers = 0;
+    in.outcomes = 0;
+    in.proposals = 0;
+    in.admissions = 0;
+    in.reflections = 0;
+    in.last_proposal_age_ms = 6 * 24 * 3_600_000;
+    var buf: [8192]u8 = undefined;
+    var w: W = .fixed(&buf);
+    try testing.expectEqual(Severity.ok, try writeFindings(&w, in)); // the old blind spot
+
+    in.paused = true;
+    in.pause_crash_latch = true;
+    in.paused_age_ms = 5 * 60_000; // even a fresh latch needs a human
+    w = .fixed(&buf);
+    try testing.expectEqual(Severity.alert, try writeFindings(&w, in));
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "self.crash_latch") != null);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "llm.zombie") == null);
+
+    // Operator pause: quiet at first, warn after 12h, alert after 72h.
+    in.pause_crash_latch = false;
+    in.paused_age_ms = operator_pause_warn_ms - 1;
+    w = .fixed(&buf);
+    try testing.expectEqual(Severity.ok, try writeFindings(&w, in));
+    in.paused_age_ms = operator_pause_warn_ms;
+    w = .fixed(&buf);
+    try testing.expectEqual(Severity.warn, try writeFindings(&w, in));
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "self.paused") != null);
+    in.paused_age_ms = operator_pause_alert_ms;
+    w = .fixed(&buf);
+    try testing.expectEqual(Severity.alert, try writeFindings(&w, in));
+
+    var rw: W = .fixed(&buf);
+    _ = try writeReport(&rw, in, "aud_p", "t");
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, rw.buffered(), .{});
+    defer parsed.deinit();
+    const stats = parsed.value.object.get("stats").?.object;
+    try testing.expect(stats.get("paused").?.bool);
+    try testing.expectEqual(operator_pause_alert_ms, stats.get("paused_age_ms").?.integer);
 }
 
 test "LLM rules honor custom thresholds" {

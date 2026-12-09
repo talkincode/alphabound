@@ -169,6 +169,7 @@ open http://127.0.0.1:18180/
   "mode": "shadow",
   "uptime_ms": 12000,
   "paused": false,
+  "pause": {"reason": "none", "since_ms": 0},
   "memories": 6,
   "private_keys": true,
   "private_ws_opt_in": false,

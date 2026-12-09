@@ -26,6 +26,22 @@ volatility_exit_hold_ms = 900000
   本功能不是全局降频器；现有更高优先级事件仍遵守各自规则及全局冷却。
 - 关闭时设 `volatility_enter = 0`；其余字段可保留。关闭与启用都需重启。
 
+### 空仓时放宽（可选）
+
+```toml
+volatility_flat_interval_ms = 900000
+```
+
+- 账户 BTC 市值低于最小交易额（视为空仓）时，高波动复查间隔取
+  `max(decision_min_interval_ms, volatility_interval_ms, volatility_flat_interval_ms)`。
+  空仓时没有持仓风险，两根完成 K 线之间每 3 分钟重算多半只是重复上一次 HOLD；
+  2026-12 的生产记录里，空仓高波动期每天约 150 次决策、全部 HOLD。
+- 只放宽高波动档本身：资金流、风险模式变化、回撤台阶、价格移动/漂移和常规节奏照旧，
+  持有仓位时完全不变。
+- 省略或 `0` 为关闭；启用时允许 3–60 分钟。`/api/v1/system` 的 `volatility.flat_interval_ms`
+  显示生效值（0 = 关闭），`AGENT_TRIGGER` 的 `volatility.interval_ms` / `volatility.flat`
+  记录当次实际间隔与是否空仓。
+
 配置校验：启用时 `0 <= exit < enter < 1`；高波动间隔允许 3–60 分钟，
 退出持续时间允许 1–60 分钟。示例阈值是可验证的初始设置，不是收益最优参数。
 

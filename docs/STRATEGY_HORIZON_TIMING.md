@@ -92,3 +92,34 @@ timing record. It does not show the change is profitable; judge that from
 - If 1D-basis plans still show negative `timing_return` after a few weeks,
   consider a deterministic check that the add and cut levels of a REBALANCE's
   plan are at least one daily ATR apart, instead of relying on the prompt.
+
+## 2026-12 follow-up: re-entry from a flat book
+
+**Evidence.** After a sharp multi-week decline the book was flat. Through the
+following V-shaped recovery the agent held cash on every decision for days
+(hundreds of consecutive HOLDs, every `add_eval` = `stay`) while the risk kernel
+had capacity for a starter position. The reasons it gave were the 1D horizon
+rule above, a lone 4H break being "weak evidence", a pending FOMC/CPI, and
+`flat_reentry_signals.reversal.status = unconfirmed`. That status could not
+change during the recovery: `confirmed` only exists for five 4H bars after a
+turn or for a breakout out of a non-uptrend window, and `continuation` needs the
+daily to be supportive. Once the 4H uptrend was older than five bars the label
+stayed `unconfirmed` until a daily recovery that was still >10% away.
+
+**Changes.**
+
+- `reversal.status = emerging`: 4H trend_up and close above SMA20 on completed
+  bars while 1D is still down or below its SMA20 (`src/tools/indicators.zig`).
+  `confirmed`, `continuation` and `unconfirmed` keep their meaning.
+- Prompt: from a flat book, a probe of up to about 0.15 weight (within the
+  kernel's flat re-entry ceiling) is legitimate on `confirmed`/`emerging` or a
+  completed 4H range break even while 1D/`1D_long` are bearish; "the daily has
+  not confirmed" alone is no longer a reason to stay at zero. The 4H-is-weak rule
+  now applies to full-size targets. Scheduled macro events are not a reason to
+  postpone an entry either (previously only de-risking was ruled out).
+- Scheduler: optional `volatility_flat_interval_ms` spaces volatility reviews
+  on a flat book (see [VOLATILITY_SCHEDULING.md](VOLATILITY_SCHEDULING.md)).
+
+Unchanged: risk kernel, admission, drawdown boundary, flat re-entry ceiling,
+execution, and the 1D horizon for full-size targets. As before, judge the
+change from `timing_return` and the benchmark, not from trade count.

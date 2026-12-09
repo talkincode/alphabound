@@ -402,8 +402,12 @@ def scenario_safety_latches_survive_restart(binpath, workdir):
         processes.append(second)
         web_ready(second)
         wait_for(lambda: second.api("/api/v1/system").get("paused") is True, 10, "durable pause")
+        assert second.api("/api/v1/system")["pause"]["reason"] == "operator", "clean restart keeps an operator pause"
+        assert not second.events("SAFETY_LATCH_PAUSED"), "a clean stop is not a crash latch"
         second.control("resume")
         wait_for(lambda: second.api("/api/v1/system").get("paused") is False, 10, "explicit resume")
+        wait_for(lambda: second.api("/api/v1/system")["pause"] == {"reason": "none", "since_ms": 0}, 10,
+                 "pause reason cleared on resume")
         second.control("flatten")
         wait_for(lambda: second.api("/api/v1/state").get("risk_mode") == "HALTED", 15, "halt latch")
         second.kill9()
@@ -412,10 +416,17 @@ def scenario_safety_latches_survive_restart(binpath, workdir):
         web_ready(third)
         wait_for(lambda: third.api("/api/v1/state").get("risk_mode") == "HALTED", 10, "durable halt")
         wait_for(lambda: third.api("/api/v1/system").get("paused") is True, 10, "unclean exit requires resume")
+        # The latch is announced, not silent: journal event and system JSON.
+        pause = third.api("/api/v1/system")["pause"]
+        assert pause["reason"] == "crash_latch" and pause["since_ms"] > 0, pause
+        latch = [json.loads(p) for _, _, p in third.events("SAFETY_LATCH_PAUSED")]
+        assert len(latch) == 1 and latch[0]["reason"] == "unclean_exit" and latch[0]["previous_mode"] == "HALTED", latch
         assert vstate()["post_order_calls"] == 0
         third.control("resume")
         wait_for(lambda: third.api("/api/v1/state").get("risk_mode") == "NORMAL", 15, "operator reset after reconcile")
-        evidence("safety", "pause and HALTED survived restarts; explicit resume restored normal operation")
+        # /system is a periodically refreshed cache; /state updates immediately.
+        wait_for(lambda: third.api("/api/v1/system")["pause"]["reason"] == "none", 10, "latch cleared on resume")
+        evidence("safety", "pause and HALTED survived restarts; crash latch announced; explicit resume restored normal operation")
     finally:
         for process in reversed(processes):
             process.stop()
@@ -554,6 +565,44 @@ def scenario_slow_http_client(binpath, workdir):
         dm.stop()
 
 
+def scenario_http_hardening(binpath, workdir):
+    """Each request below aborted the daemon through std.http assertions
+    (2026-11 crash loop -> crash latch -> weeks without decisions). Every one
+    must now get a response, close the connection, and leave the process up."""
+    ctl("reset")
+    ctl("set", usdt="1000", btc="0", llm_action="HOLD", llm_delay_s=0)
+    dm = Daemon(binpath, workdir, "http-hardening").start()
+    cases = [
+        ("bodyless POST", b"POST /api/v1/review/chat HTTP/1.1\r\nHost: x\r\n\r\n", b"400"),
+        ("Expect: 100-continue", b"POST /api/v1/review/chat HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n"
+         b"Expect: 100-continue\r\n\r\n{}", b"100 Continue"),
+        ("unknown Expect", b"POST /api/v1/review/chat HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n"
+         b"Expect: foo\r\n\r\n{}", b"417"),
+        ("declared body never sent", b"POST /api/v1/review/chat HTTP/1.1\r\nHost: x\r\nContent-Length: 999999\r\n\r\n{",
+         b"413"),
+        ("keep-alive GET", b"GET /health/live HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\r\n", b"200"),
+    ]
+    try:
+        web_ready(dm)
+        for name, raw, expect in cases:
+            with socket.create_connection(("127.0.0.1", WEB_PORT), timeout=5) as s:
+                s.sendall(raw)
+                data = b""
+                while True:
+                    chunk = s.recv(65536)
+                    if not chunk:
+                        break  # server closed: one request per connection
+                    data += chunk
+            time.sleep(0.2)
+            assert dm.alive(), "daemon died on %s" % name
+            assert expect in data.split(b"\r\n")[0], "%s: %r" % (name, data[:120])
+            assert b"connection: close" in data.lower(), "%s: keep-alive advertised" % name
+        assert dm.api("/health/live")["status"] == "ok"
+        evidence("http-hardening", "bodyless/Expect/oversized POSTs answered and closed; daemon stayed up")
+    finally:
+        dm.stop()
+
+
 SCENARIOS = {
     "network_stall": scenario_network_stalls,
     "accounting_quarantine": scenario_accounting_quarantine,
@@ -561,6 +610,7 @@ SCENARIOS = {
     "deploy_handoff": scenario_deploy_handoff,
     "strategy_cycle": scenario_strategy_cycle,
     "slow_http": scenario_slow_http_client,
+    "http_hardening": scenario_http_hardening,
     "foreign_order_exit": scenario_foreign_order_exit,
     "slow_model": scenario_slow_model_risk_and_flatten,
     "lost_response": scenario_lost_order_response,
