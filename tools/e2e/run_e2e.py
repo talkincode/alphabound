@@ -406,7 +406,8 @@ def scenario_safety_latches_survive_restart(binpath, workdir):
         assert not second.events("SAFETY_LATCH_PAUSED"), "a clean stop is not a crash latch"
         second.control("resume")
         wait_for(lambda: second.api("/api/v1/system").get("paused") is False, 10, "explicit resume")
-        assert second.api("/api/v1/system")["pause"] == {"reason": "none", "since_ms": 0}
+        wait_for(lambda: second.api("/api/v1/system")["pause"] == {"reason": "none", "since_ms": 0}, 10,
+                 "pause reason cleared on resume")
         second.control("flatten")
         wait_for(lambda: second.api("/api/v1/state").get("risk_mode") == "HALTED", 15, "halt latch")
         second.kill9()
@@ -423,7 +424,8 @@ def scenario_safety_latches_survive_restart(binpath, workdir):
         assert vstate()["post_order_calls"] == 0
         third.control("resume")
         wait_for(lambda: third.api("/api/v1/state").get("risk_mode") == "NORMAL", 15, "operator reset after reconcile")
-        assert third.api("/api/v1/system")["pause"]["reason"] == "none"
+        # /system is a periodically refreshed cache; /state updates immediately.
+        wait_for(lambda: third.api("/api/v1/system")["pause"]["reason"] == "none", 10, "latch cleared on resume")
         evidence("safety", "pause and HALTED survived restarts; crash latch announced; explicit resume restored normal operation")
     finally:
         for process in reversed(processes):
