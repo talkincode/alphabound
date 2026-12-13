@@ -81,7 +81,9 @@ pub fn row(call: Call, ts_buf: []u8) storage.LlmUsageRow {
 /// The dashboard labels this a market estimate, not an invoice: a gateway or
 /// reseller may bill differently. Unknown models intentionally stay unpriced.
 fn pricingFor(model: []const u8, ts_ms: i64) ?Pricing {
-    if (std.ascii.indexOfIgnoreCase(model, "deepseek-v4-flash") == null) return null;
+    const is_v4_flash = std.ascii.indexOfIgnoreCase(model, "deepseek-v4-flash") != null or
+        std.ascii.indexOfIgnoreCase(model, "deepseek-flash") != null;
+    if (!is_v4_flash) return null;
     const hour_utc: i64 = @mod(@divFloor(ts_ms, std.time.ms_per_hour), 24);
     const peak = (hour_utc >= 1 and hour_utc < 4) or (hour_utc >= 6 and hour_utc < 10);
     return if (peak)
@@ -130,6 +132,18 @@ test "DeepSeek V4 Flash pricing applies peak and cache rates" {
     }, &peak_ts);
     try testing.expectEqual(@as(u64, 440), peak.input_cost_nano_usd);
     try testing.expectEqual(@as(u64, 1320), peak.output_cost_nano_usd);
+
+    var alias_ts: [40]u8 = undefined;
+    const alias = row(.{
+        .ts_ms = std.time.ms_per_hour,
+        .call_kind = "proposal",
+        .model = "deepseek-flash",
+        .outcome = .ok,
+        .usage = .{ .reported = true, .prompt_tokens = 1, .completion_tokens = 1 },
+    }, &alias_ts);
+    try testing.expect(alias.cost_known);
+    try testing.expectEqual(@as(u64, 440), alias.input_cost_nano_usd);
+    try testing.expectEqual(@as(u64, 1320), alias.output_cost_nano_usd);
 }
 
 test "unknown or omitted usage remains explicitly unpriced" {

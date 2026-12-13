@@ -10,6 +10,7 @@ const db = @import("../storage/db.zig");
 const cache = @import("../web/cache.zig");
 const openai = @import("../agent/openai.zig");
 const writing = @import("writing.zig");
+const llm_usage = @import("../observability/llm_usage.zig");
 const redaction = @import("../observability/redaction.zig");
 
 const default_article_prompt: []const u8 = @embedFile("writing_article_prompt");
@@ -193,13 +194,16 @@ fn executeArticle(self: *Lane, now_ms: i64, trigger_kind: []const u8) void {
 
     var attempt: u8 = 0;
     while (attempt < 2) : (attempt += 1) {
+        const started_ms = clock.SystemClock.clock().wallMs();
         const res = client.chat(default_article_prompt, user_msg) catch |err| {
+            recordWritingUsage(&database, "writing_article", self.cfg.llm_model, started_ms, .failed, writingErrorClass(err), .{});
             var status_buf: [128]u8 = undefined;
             const msg = std.fmt.bufPrint(&status_buf, "article:error:llm_{t}", .{err}) catch "article:error:llm_failed";
             saveStatus(&database, now_ms, msg);
             return;
         };
         defer self.gpa.free(res.content);
+        recordWritingUsage(&database, "writing_article", self.cfg.llm_model, started_ms, .ok, "", res.usage);
 
         if (writing.parseAndValidateArticle(
             self.gpa,
@@ -356,13 +360,16 @@ fn executeJournal(self: *Lane, now_ms: i64, trigger: writing.JournalTrigger, man
 
     var attempt: u8 = 0;
     while (attempt < 2) : (attempt += 1) {
+        const started_ms = clock.SystemClock.clock().wallMs();
         const res = client.chat(default_journal_prompt, user_msg) catch |err| {
+            recordWritingUsage(&database, "writing_journal", self.cfg.llm_model, started_ms, .failed, writingErrorClass(err), .{});
             var status_buf: [128]u8 = undefined;
             const msg = std.fmt.bufPrint(&status_buf, "journal:error:llm_{t}", .{err}) catch "journal:error:llm_failed";
             saveStatus(&database, now_ms, msg);
             return;
         };
         defer self.gpa.free(res.content);
+        recordWritingUsage(&database, "writing_journal", self.cfg.llm_model, started_ms, .ok, "", res.usage);
 
         if (writing.parseAndValidateJournal(
             self.gpa,
@@ -715,4 +722,64 @@ pub fn renderStatusJson(
     try writing.writeJsonString(&w, last_status);
     try w.writeByte('}');
     return w.buffered();
+}
+
+fn writingErrorClass(err: openai.Error) []const u8 {
+    return switch (err) {
+        error.HttpFailed => "http_failed",
+        error.Timeout => "timeout",
+        error.ConnectTimeout => "connect",
+        error.ApiError => "api_error",
+        error.MalformedResponse => "malformed_response",
+        error.EmptyContent => "empty_content",
+        error.OutOfMemory => "oom",
+        error.BufferTooSmall => "buffer",
+    };
+}
+
+fn recordWritingUsage(
+    database: *db.Db,
+    call_kind: []const u8,
+    model: []const u8,
+    started_ms: i64,
+    outcome: llm_usage.Outcome,
+    error_class: []const u8,
+    usage: openai.Usage,
+) void {
+    var repo = db.LlmUsageRepo.init(database) catch |err| {
+        std.debug.print("[writing] usage repo init failed: {t}\n", .{err});
+        return;
+    };
+    defer repo.deinit();
+    var ts_buf: [40]u8 = undefined;
+    const latency_ms = @max(@as(i64, 0), clock.SystemClock.clock().wallMs() - started_ms);
+    repo.append(llm_usage.row(.{
+        .ts_ms = started_ms,
+        .call_kind = call_kind,
+        .model = model,
+        .outcome = outcome,
+        .error_class = error_class,
+        .latency_ms = latency_ms,
+        .usage = usage,
+    }, &ts_buf)) catch |err| {
+        std.debug.print("[writing] usage ledger append failed: {t}\n", .{err});
+    };
+}
+
+test "recordWritingUsage persists priced llm_usage rows for writing calls" {
+    const testing = std.testing;
+    var database = try db.Db.open(":memory:");
+    defer database.close();
+
+    recordWritingUsage(&database, "writing_journal", "deepseek-flash", 3_600_000, .ok, "", .{
+        .reported = true,
+        .prompt_tokens = 1200,
+        .cached_prompt_tokens = 400,
+        .completion_tokens = 300,
+        .total_tokens = 1500,
+    });
+    recordWritingUsage(&database, "writing_article", "deepseek-flash", 3_601_000, .failed, "timeout", .{});
+
+    try testing.expectEqual(@as(i64, 1), try database.queryInt("SELECT COUNT(*) FROM llm_usage WHERE call_kind='writing_journal' AND outcome='ok' AND cost_known=1 AND total_tokens=1500"));
+    try testing.expectEqual(@as(i64, 1), try database.queryInt("SELECT COUNT(*) FROM llm_usage WHERE call_kind='writing_article' AND outcome='error' AND error_class='timeout'"));
 }

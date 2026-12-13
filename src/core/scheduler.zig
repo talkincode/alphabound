@@ -233,12 +233,21 @@ pub const Scheduler = struct {
     }
 
     /// Spacing of volatility re-decisions: the global floor and the
-    /// high-volatility interval, widened while flat when configured.
+    /// high-volatility interval, widened while flat when configured, and
+    /// exponentially dampened after consecutive no-op decisions when
+    /// `noop_backoff_cap_ms > 0`.
     pub fn volatilityIntervalMs(self: *const Scheduler) i64 {
         const p = self.params;
-        const base = @max(p.min_interval_ms, p.volatility_interval_ms);
-        if (self.flat and p.volatility_flat_interval_ms > 0) return @max(base, p.volatility_flat_interval_ms);
-        return base;
+        const floor = @max(p.min_interval_ms, p.volatility_interval_ms);
+        const base = if (self.flat and p.volatility_flat_interval_ms > 0)
+            @max(floor, p.volatility_flat_interval_ms)
+        else
+            floor;
+        if (p.noop_backoff_cap_ms <= 0 or self.consecutive_noops == 0)
+            return base;
+        const shift: u6 = @intCast(@min(self.consecutive_noops, 20));
+        const scaled = base *| (@as(i64, 1) <<| shift);
+        return @min(scaled, @max(p.noop_backoff_cap_ms, base));
     }
 
     fn windowMs(self: *const Scheduler) i64 {
@@ -354,7 +363,9 @@ pub const Scheduler = struct {
                 return .{ .fire = true, .reason = .drawdown_step };
         }
 
-        if (self.volatilityStatus(now_ms).active and elapsed >= self.volatilityIntervalMs())
+        if (self.volatilityStatus(now_ms).active and
+            self.volatility_exit_since_ms == null and
+            elapsed >= self.volatilityIntervalMs())
             return .{ .fire = true, .reason = .volatility };
 
         if (!p.price_move.isZero() and !p.price_move.isNegative() and
@@ -510,12 +521,13 @@ test "volatility warmup quiet disabled and bidirectional round trip extrema" {
     }
 }
 
-test "volatility repeats despite HOLD and noops but respects cooldown and precedence" {
+test "volatility repeats despite HOLD when noop backoff disabled and respects precedence" {
     var s = Scheduler.init(.{
         .volatility_enter = d("0.01"),
         .base_interval_ms = 3_600_000,
         .review_backoff_max_ms = 7_200_000,
-        .noop_backoff_cap_ms = 7_200_000,
+        .noop_backoff_cap_ms = 0,
+        .min_interval_ms = 180_000,
         .price_move = d("0.001"),
         .drawdown_step = d("0.01"),
     });
@@ -547,6 +559,65 @@ test "volatility repeats despite HOLD and noops but respects cooldown and preced
     try testing.expect(!s.evaluate(now, d("101"), d("0.01"), .halted).fire);
     s.params.base_interval_ms = 0;
     try testing.expect(!s.evaluate(now + 1, d("101"), Decimal.zero, .normal).fire);
+}
+
+test "volatility backs off on consecutive noops, resets on trade, and suppresses exit-hold tail" {
+    var s = Scheduler.init(.{
+        .volatility_enter = d("0.01"),
+        .volatility_exit = d("0.006"),
+        .volatility_interval_ms = 180_000,
+        .volatility_exit_hold_ms = 900_000,
+        .min_interval_ms = 180_000,
+        .base_interval_ms = 3_600_000,
+        .noop_backoff_cap_ms = 1_800_000,
+        .drawdown_step = d("0.01"),
+    });
+    warmVolatility(&s);
+    s.observePrice(900_001, d("102"));
+    s.commit(900_001, d("102"), Decimal.zero, .normal);
+    try testing.expectEqual(@as(i64, 180_000), s.volatilityIntervalMs());
+
+    // Consecutive noops double volatility spacing up to noop_backoff_cap_ms.
+    s.noteOutcome(false);
+    try testing.expectEqual(@as(i64, 360_000), s.volatilityIntervalMs());
+    s.noteOutcome(false);
+    try testing.expectEqual(@as(i64, 720_000), s.volatilityIntervalMs());
+    s.noteOutcome(false);
+    try testing.expectEqual(@as(i64, 1_440_000), s.volatilityIntervalMs());
+    s.noteOutcome(false);
+    try testing.expectEqual(@as(i64, 1_800_000), s.volatilityIntervalMs());
+
+    // Before backoff elapses, volatility does not fire, while drawdown_step cuts through.
+    var t: i64 = 900_001;
+    for (0..3) |_| {
+        t += 60_000;
+        s.observePrice(t, d("102"));
+    }
+    try testing.expect(!s.evaluate(t, d("102"), Decimal.zero, .normal).fire);
+    try testing.expectEqual(TriggerReason.drawdown_step, s.evaluate(t, d("102"), d("0.01"), .normal).reason);
+
+    // A real trade resets noops and immediately restores base volatility cadence.
+    s.noteOutcome(true);
+    try testing.expectEqual(@as(i64, 180_000), s.volatilityIntervalMs());
+    try testing.expectEqual(TriggerReason.volatility, s.evaluate(t, d("102"), Decimal.zero, .normal).reason);
+    s.commit(t, d("102"), Decimal.zero, .normal);
+
+    // Once the 15m range calms to <= volatility_exit, exit_hold keeps active=true
+    // but suppresses repeated volatility fires until range rebounds above exit.
+    for (0..16) |_| {
+        t += 60_000;
+        s.observePrice(t, d("102"));
+    }
+    try testing.expect(s.volatilityStatus(t).active);
+    try testing.expect(s.volatility_exit_since_ms != null);
+    try testing.expect(!s.evaluate(t, d("102"), Decimal.zero, .normal).fire);
+
+    // Rebounding above volatility_exit clears the exit timer and resumes volatility fire.
+    t += 60_000;
+    s.observePrice(t, d("102.8"));
+    try testing.expect(s.volatilityStatus(t).active);
+    try testing.expect(s.volatility_exit_since_ms == null);
+    try testing.expectEqual(TriggerReason.volatility, s.evaluate(t, d("102.8"), Decimal.zero, .normal).reason);
 }
 
 test "flat book widens only volatility spacing; events and held books unchanged" {
